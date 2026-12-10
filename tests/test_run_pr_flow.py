@@ -1478,3 +1478,52 @@ def test_github_auth_token_timeout_and_discover_default_branch_on_timeout(tmp_pa
         runner=_FallbackRunner(),
     )
     assert _discover_default_branch(rt=rt_fallback) == "develop"
+
+
+def test_sync_attachments_skips_auth_token_when_no_allowed_urls_and_posts_skip_notice_once(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    issue = IssueDetail(
+        number=5,
+        title="t",
+        url="https://example.test/issues/5",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        body="",
+        labels=("autocoder",),
+        comments=(
+            IssueComment(
+                id="c1",
+                author="trusted-user",
+                body="see https://external.example/report.pdf",
+                created_at="2026-02-13T00:00:00Z",
+                updated_at="2026-02-13T00:00:00Z",
+                url="https://example.test/issues/5#c1",
+            ),
+        ),
+    )
+    comments: list[tuple[int, str]] = []
+    rt = SimpleNamespace(
+        repo=SimpleNamespace(host="github.com", full_name="owner/repo"),
+        cfg=SimpleNamespace(allowed_github_logins=("trusted-user",)),
+        gh=SimpleNamespace(issue_comment=lambda *, number, body: comments.append((number, body))),
+        runner=SimpleNamespace(),
+    )
+
+    def _forbid_auth_token(*, rt):
+        raise AssertionError("_github_auth_token should not be called when zero candidate URLs are allowed")
+
+    monkeypatch.setattr("autocoder.run._github_auth_token", _forbid_auth_token)
+
+    _sync_issue_author_attachments(rt=rt, issue=issue, pr=None, worktree_dir=worktree)
+    _sync_issue_author_attachments(rt=rt, issue=issue, pr=None, worktree_dir=worktree)
+
+    assert len(comments) == 1
+    assert comments[0][0] == 5
+    assert comments[0][1].startswith("[autocoder]\n\n")
+    assert "https://external.example/report.pdf" in comments[0][1]
+    assert "not-attachment" in comments[0][1]

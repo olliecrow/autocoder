@@ -16,6 +16,7 @@ from .attachments import (
     allowed_attachment_hosts_for_repo_host,
     download_attachments,
     extract_urls,
+    is_allowed_attachment_url,
 )
 from .claim import parse_claim_comment
 from .codex import CodexClient
@@ -512,9 +513,15 @@ def _sync_issue_author_attachments(
     )
     existing_downloaded: list[dict[str, object]] = []
     existing_by_url: dict[str, dict[str, object]] = {}
+    previous_skip_reasons: dict[str, str] = {}
     if manifest_path.exists():
         try:
             raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+            raw_skip_reasons = raw.get("skip_reasons")
+            if isinstance(raw_skip_reasons, dict):
+                previous_skip_reasons = {
+                    str(k): str(v) for k, v in raw_skip_reasons.items() if k and v
+                }
             for it in raw.get("downloaded") or []:
                 if not isinstance(it, dict):
                     continue
@@ -539,6 +546,7 @@ def _sync_issue_author_attachments(
         except Exception:
             existing_downloaded = []
             existing_by_url = {}
+            previous_skip_reasons = {}
 
     to_download = [u for u in urls if u not in existing_by_url]
     current_urls = set(urls)
@@ -591,15 +599,21 @@ def _sync_issue_author_attachments(
             artifacts_dir_resolved = artifacts_dir.resolve()
             if not artifacts_dir_resolved.is_relative_to(worktree_resolved):
                 raise RuntimeError("refusing to use .autocoder/artifacts directory outside worktree")
-            auth_token = _github_auth_token(rt=rt)
+            allowed_hosts = allowed_attachment_hosts_for_repo_host(rt.repo.host)
+            repo_full_name = getattr(rt.repo, "full_name", None)
+            has_allowed_candidate = any(
+                is_allowed_attachment_url(u, allowed_hosts=allowed_hosts, repo_full_name=repo_full_name)
+                for u in to_download
+            )
+            auth_token = _github_auth_token(rt=rt) if has_allowed_candidate else None
             result = download_attachments(
                 urls=to_download,
                 dest_dir=artifacts_dir,
                 auth_token=auth_token,
                 auth_host=rt.repo.host,
-                repo_full_name=getattr(rt.repo, "full_name", None),
+                repo_full_name=repo_full_name,
                 total_cap_bytes=remaining_bytes,
-                allowed_hosts=allowed_attachment_hosts_for_repo_host(rt.repo.host),
+                allowed_hosts=allowed_hosts,
             )
             skip_reasons.extend(getattr(result, "skip_reasons", ()))
             for downloaded in result.downloaded:
@@ -617,12 +631,42 @@ def _sync_issue_author_attachments(
 
     downloaded_rows.sort(key=lambda d: str(d.get("url") or ""))
     skipped_urls = sorted(set(skipped_urls))
+    current_skip_reasons = dict(skip_reasons)
+    new_skip_reasons = {
+        url: reason
+        for url, reason in sorted(current_skip_reasons.items())
+        if previous_skip_reasons.get(url) != reason
+    }
+    if new_skip_reasons:
+        gh = getattr(rt, "gh", None)
+        issue_comment = getattr(gh, "issue_comment", None)
+        if callable(issue_comment):
+            lines = [
+                "skipped one or more attachment links during attachment sync:",
+                "",
+                *[f"- {url} (`{reason}`)" for url, reason in new_skip_reasons.items()],
+                "",
+                "if any of these files are required, please re-attach them on GitHub within the 200MB per-issue cap or provide an alternative.",
+            ]
+            try:
+                issue_comment(
+                    number=issue.number,
+                    body=_wrap_comment("\n".join(lines), redactions=[str(Path.home())]),
+                )
+            except CommandError as e:
+                _log_exception(
+                    "unable to post attachment skip notice",
+                    e,
+                    level="warn",
+                    issue=issue.number,
+                )
+
     manifest = {
         "issue_number": issue.number,
         "issue_author": issue_actor,
         "downloaded": downloaded_rows,
         "skipped_urls": skipped_urls,
-        "skip_reasons": dict(skip_reasons),
+        "skip_reasons": current_skip_reasons,
     }
     _reject_symlink(manifest_path, label=".autocoder/artifacts/attachments-manifest.json")
     write_text_atomic(manifest_path, json.dumps(manifest, indent=2, sort_keys=True) + "\n", mode=0o600)

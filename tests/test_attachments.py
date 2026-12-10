@@ -272,3 +272,138 @@ def test_redirect_only_hosts_and_cross_repo_raw_are_not_initial_urls():
         assert not is_allowed_attachment_url(url, allowed_hosts=allowed, repo_full_name='owner/repo')
     assert is_allowed_attachment_url('https://raw.githubusercontent.com/owner/repo/main/file',
                                      allowed_hosts=allowed, repo_full_name='owner/repo')
+
+
+def test_malformed_ipv6_redirect_port_creds_and_empty_allowed_hosts(tmp_path: Path) -> None:
+    allowed = {"github.com"}
+    assert not is_allowed_attachment_url("https://[invalid/a.png", allowed_hosts=allowed)
+
+    handler = _SafeRedirectHandler(allowed_hosts=allowed)
+    req = urllib.request.Request("https://github.com/user-attachments/files/1/a.txt")
+    for bad_target in (
+        "https://[invalid/a.png",
+        "https://github.com:8443/user-attachments/files/1/a.txt",
+        "https://user:pass@github.com/user-attachments/files/1/a.txt",
+        "https://user@github.com/user-attachments/files/1/a.txt",
+    ):
+        assert handler.redirect_request(req, None, 302, "Found", {}, bad_target) is None
+
+    # Explicit empty allowed_hosts set must deny all URLs instead of falling back to defaults.
+    res = download_attachments(
+        urls=[
+            "https://github.com/user-attachments/files/1/a.txt",
+            "https://[invalid/a.png",
+        ],
+        dest_dir=tmp_path,
+        auth_token=None,
+        total_cap_bytes=1024,
+        allowed_hosts=set(),
+    )
+    assert res.downloaded == ()
+    assert dict(res.skip_reasons) == {
+        "https://github.com/user-attachments/files/1/a.txt": "not-attachment",
+        "https://[invalid/a.png": "not-attachment",
+    }
+
+
+def test_download_attachments_orphan_recovery_symlink_exists_and_distinct_skip_reasons(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import hashlib
+
+    orphan_url = "https://github.com/user-attachments/files/1/orphan.txt"
+    symlink_url = "https://github.com/user-attachments/files/2/link.txt"
+    empty_url = "https://github.com/user-attachments/files/3/empty.txt"
+    cap_url = "https://github.com/user-attachments/files/4/big.txt"
+    bad_url = "https://example.com/nope.txt"
+
+    orphan_name = f"{hashlib.sha256(orphan_url.encode('utf-8')).hexdigest()[:16]}-orphan.txt"
+    orphan_path = tmp_path / orphan_name
+    orphan_path.write_bytes(b"stale-partial")
+
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"keep-me")
+    symlink_name = f"{hashlib.sha256(symlink_url.encode('utf-8')).hexdigest()[:16]}-link.txt"
+    symlink_path = tmp_path / symlink_name
+    symlink_path.symlink_to(outside)
+
+    opener = _Opener(
+        {
+            orphan_url: b"fresh",
+            symlink_url: b"ignored",
+            empty_url: b"",
+            cap_url: b"0123456789abcdef",
+        }
+    )
+    monkeypatch.setattr("autocoder.attachments.urllib.request.build_opener", lambda handler: opener)
+
+    res = download_attachments(
+        urls=[orphan_url, symlink_url, empty_url, cap_url, bad_url],
+        dest_dir=tmp_path,
+        auth_token=None,
+        total_cap_bytes=10,
+        allowed_hosts={"github.com"},
+    )
+
+    assert len(res.downloaded) == 1
+    assert res.downloaded[0].path == orphan_path
+    assert orphan_path.read_bytes() == b"fresh"
+    assert orphan_path.stat().st_mode & 0o777 == 0o600
+    assert symlink_path.is_symlink()
+    assert outside.read_bytes() == b"keep-me"
+    assert dict(res.skip_reasons) == {
+        symlink_url: "exists",
+        empty_url: "empty",
+        cap_url: "cap",
+        bad_url: "not-attachment",
+    }
+
+
+def test_download_attachments_retries_5xx_and_network_errors_never_4xx_and_preserves_existing_on_error(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import hashlib
+    import urllib.error
+
+    flaky_url = "https://github.com/user-attachments/files/1/flaky.txt"
+    missing_url = "https://github.com/user-attachments/files/2/missing.txt"
+    existing_name = f"{hashlib.sha256(missing_url.encode('utf-8')).hexdigest()[:16]}-missing.txt"
+    existing_file = tmp_path / existing_name
+    existing_file.write_bytes(b"pre-existing")
+
+    attempts = {flaky_url: 0, missing_url: 0}
+    sleeps: list[float] = []
+
+    class _FlakyOpener:
+        def open(self, request: urllib.request.Request, *, timeout: float):
+            url = request.full_url
+            attempts[url] += 1
+            if url == flaky_url:
+                if attempts[url] == 1:
+                    raise urllib.error.HTTPError(url, 503, "Service Unavailable", {}, None)
+                if attempts[url] == 2:
+                    raise urllib.error.URLError("connection reset")
+                return _Response(b"recovered")
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr("autocoder.attachments.urllib.request.build_opener", lambda handler: _FlakyOpener())
+
+    res = download_attachments(
+        urls=[flaky_url, missing_url],
+        dest_dir=tmp_path,
+        auth_token=None,
+        total_cap_bytes=1024,
+        allowed_hosts={"github.com"},
+        sleep=sleeps.append,
+    )
+
+    assert len(res.downloaded) == 1
+    assert res.downloaded[0].url == flaky_url
+    assert attempts[flaky_url] == 3
+    assert attempts[missing_url] == 1
+    assert sleeps == [0.5, 1.5]
+    assert dict(res.skip_reasons) == {missing_url: "http-error"}
+    # Pre-existing file was never created by this call, so HTTP error must not unlink it.
+    assert existing_file.read_bytes() == b"pre-existing"
