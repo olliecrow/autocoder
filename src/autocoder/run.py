@@ -408,6 +408,57 @@ def _issue_author_attachment_urls(
     return tuple(out)
 
 
+def _reject_symlink(path: Path, *, label: str) -> None:
+    if path.is_symlink():
+        raise RuntimeError(f"refusing to use symlinked {label} path in worktree")
+
+
+def _ensure_worktree_autocoder_dir(*, worktree_dir: Path, subdir: str | None = None) -> Path:
+    worktree_resolved = worktree_dir.resolve()
+    autocoder_dir = worktree_dir / ".autocoder"
+    _reject_symlink(autocoder_dir, label=".autocoder")
+    if autocoder_dir.exists() and not autocoder_dir.is_dir():
+        raise RuntimeError("refusing to use non-directory .autocoder path in worktree")
+    autocoder_dir.mkdir(exist_ok=True)
+    _reject_symlink(autocoder_dir, label=".autocoder")
+    if not autocoder_dir.resolve().is_relative_to(worktree_resolved):
+        raise RuntimeError("refusing to use .autocoder directory outside worktree")
+
+    if subdir is None:
+        return autocoder_dir
+
+    target_dir = autocoder_dir / subdir
+    _reject_symlink(target_dir, label=f".autocoder/{subdir}")
+    if target_dir.exists() and not target_dir.is_dir():
+        raise RuntimeError(f"refusing to use non-directory .autocoder/{subdir} path in worktree")
+    target_dir.mkdir(exist_ok=True)
+    _reject_symlink(target_dir, label=f".autocoder/{subdir}")
+    if not target_dir.resolve().is_relative_to(worktree_resolved):
+        raise RuntimeError(f"refusing to use .autocoder/{subdir} directory outside worktree")
+    return target_dir
+
+
+def _resolve_artifact_target(
+    *,
+    worktree_dir: Path,
+    artifacts_dir_resolved: Path,
+    rel_path: str,
+) -> Path | None:
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        return None
+    candidate = worktree_dir / rel
+    cur = candidate
+    while cur != worktree_dir and cur != cur.parent:
+        if cur.is_symlink():
+            return None
+        cur = cur.parent
+    resolved = candidate.resolve()
+    if resolved == artifacts_dir_resolved or not resolved.is_relative_to(artifacts_dir_resolved):
+        return None
+    return resolved
+
+
 def _sync_issue_author_attachments(
     *,
     rt: _Runtime,
@@ -416,9 +467,13 @@ def _sync_issue_author_attachments(
     worktree_dir: Path,
 ) -> None:
     issue_actor = normalize_login(issue.author)
-    artifacts_dir = worktree_dir / ".autocoder" / "artifacts"
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    artifacts_dir = _ensure_worktree_autocoder_dir(worktree_dir=worktree_dir, subdir="artifacts")
+    worktree_resolved = worktree_dir.resolve()
+    artifacts_dir_resolved = artifacts_dir.resolve()
+    if not artifacts_dir_resolved.is_relative_to(worktree_resolved):
+        raise RuntimeError("refusing to use .autocoder/artifacts directory outside worktree")
     manifest_path = artifacts_dir / "attachments-manifest.json"
+    _reject_symlink(manifest_path, label=".autocoder/artifacts/attachments-manifest.json")
 
     pr_full = None
     has_complete_pr_context = pr is None
@@ -446,13 +501,17 @@ def _sync_issue_author_attachments(
                 rel_path = str(it.get("path") or "")
                 if not url or not rel_path:
                     continue
-                p = worktree_dir / rel_path
-                if not p.exists():
+                target = _resolve_artifact_target(
+                    worktree_dir=worktree_dir,
+                    artifacts_dir_resolved=artifacts_dir_resolved,
+                    rel_path=rel_path,
+                )
+                if target is None or not target.is_file():
                     continue
                 row = {
                     "url": url,
                     "path": rel_path,
-                    "size_bytes": p.stat().st_size,
+                    "size_bytes": target.stat().st_size,
                 }
                 existing_by_url[url] = row
                 existing_downloaded.append(row)
@@ -462,7 +521,6 @@ def _sync_issue_author_attachments(
 
     to_download = [u for u in urls if u not in existing_by_url]
     current_urls = set(urls)
-    artifacts_dir_resolved = artifacts_dir.resolve()
     downloaded_rows: list[dict[str, object]]
     if has_complete_pr_context:
         stale_rows = [row for row in existing_downloaded if str(row.get("url") or "") not in current_urls]
@@ -470,13 +528,17 @@ def _sync_issue_author_attachments(
             rel_path = str(row.get("path") or "")
             if not rel_path:
                 continue
-            target = (worktree_dir / rel_path).resolve()
-            if not target.is_relative_to(artifacts_dir_resolved):
+            target = _resolve_artifact_target(
+                worktree_dir=worktree_dir,
+                artifacts_dir_resolved=artifacts_dir_resolved,
+                rel_path=rel_path,
+            )
+            if target is None:
                 _log(
                     "skipping stale attachment delete outside artifacts dir",
                     level="warn",
                     issue=issue.number,
-                    path=target,
+                    path=rel_path,
                 )
                 continue
             try:
@@ -504,6 +566,10 @@ def _sync_issue_author_attachments(
             skipped_urls.extend(to_download)
             skip_reasons.extend((url, "cap") for url in to_download)
         else:
+            artifacts_dir = _ensure_worktree_autocoder_dir(worktree_dir=worktree_dir, subdir="artifacts")
+            artifacts_dir_resolved = artifacts_dir.resolve()
+            if not artifacts_dir_resolved.is_relative_to(worktree_resolved):
+                raise RuntimeError("refusing to use .autocoder/artifacts directory outside worktree")
             auth_token = _github_auth_token(rt=rt)
             result = download_attachments(
                 urls=to_download,
@@ -516,6 +582,8 @@ def _sync_issue_author_attachments(
             )
             skip_reasons.extend(getattr(result, "skip_reasons", ()))
             for downloaded in result.downloaded:
+                if downloaded.path.is_symlink() or not downloaded.path.resolve().is_relative_to(artifacts_dir_resolved):
+                    raise RuntimeError("refusing downloaded attachment path outside .autocoder/artifacts")
                 rel = downloaded.path.relative_to(worktree_dir)
                 downloaded_rows.append(
                     {
@@ -535,6 +603,7 @@ def _sync_issue_author_attachments(
         "skipped_urls": skipped_urls,
         "skip_reasons": dict(skip_reasons),
     }
+    _reject_symlink(manifest_path, label=".autocoder/artifacts/attachments-manifest.json")
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     _log(
         "attachment sync complete",
@@ -683,8 +752,8 @@ def _ensure_worktree(*, rt: _Runtime, issue_state: IssueState, issue: IssueDetai
         base_ref=f"origin/{rt.default_branch}",
     )
 
-    (worktree_dir / ".autocoder" / "artifacts").mkdir(parents=True, exist_ok=True)
-    (worktree_dir / ".autocoder" / "plan").mkdir(parents=True, exist_ok=True)
+    _ensure_worktree_autocoder_dir(worktree_dir=worktree_dir, subdir="artifacts")
+    _ensure_worktree_autocoder_dir(worktree_dir=worktree_dir, subdir="plan")
     env_dst = worktree_dir / ".env"
     had_env_before = env_dst.exists()
     ensure_worktree_env(managed_clone_dir=rt.managed_dir, worktree_dir=worktree_dir)
@@ -1108,8 +1177,9 @@ def _prepare_trusted_thread_context(
             ),
         }
 
-    out_path = worktree_dir / ".autocoder" / "artifacts" / "trusted-thread-context.json"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    artifacts_dir = _ensure_worktree_autocoder_dir(worktree_dir=worktree_dir, subdir="artifacts")
+    out_path = artifacts_dir / "trusted-thread-context.json"
+    _reject_symlink(out_path, label=".autocoder/artifacts/trusted-thread-context.json")
     out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=True, sort_keys=True) + "\n", encoding="utf-8")
     return out_path
 
@@ -1244,10 +1314,13 @@ def _maybe_run_codex(
         available_skills=available_skills,
     )
 
-    plan_dir = worktree_dir / ".autocoder" / "plan"
+    plan_dir = _ensure_worktree_autocoder_dir(worktree_dir=worktree_dir, subdir="plan")
     prompt_path = plan_dir / "codex-prompt.txt"
     schema_path = plan_dir / "codex-output-schema.json"
     output_path = plan_dir / "codex-last-message.json"
+    _reject_symlink(prompt_path, label=".autocoder/plan/codex-prompt.txt")
+    _reject_symlink(schema_path, label=".autocoder/plan/codex-output-schema.json")
+    _reject_symlink(output_path, label=".autocoder/plan/codex-last-message.json")
     prompt_path.write_text(prompt, encoding="utf-8")
 
     pr_number = pr.number if pr is not None else None

@@ -570,6 +570,144 @@ def test_sync_issue_author_attachments_does_not_delete_files_outside_artifacts(t
     assert outside_path.exists()
 
 
+@pytest.mark.parametrize("link_rel", [".autocoder", ".autocoder/artifacts"])
+def test_sync_issue_author_attachments_rejects_symlinked_dirs(
+    tmp_path: Path,
+    monkeypatch,  # type: ignore[no-untyped-def]
+    link_rel: str,
+) -> None:
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link_path = worktree / link_rel
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    link_path.symlink_to(outside, target_is_directory=True)
+
+    issue = IssueDetail(
+        number=1,
+        title="t",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        body="",
+        labels=("autocoder",),
+        comments=(),
+    )
+    rt = SimpleNamespace(
+        repo=SimpleNamespace(host="github.com"),
+        cfg=SimpleNamespace(mentions=(), allowed_github_logins=("trusted-user",)),
+        gh=SimpleNamespace(),
+        runner=SimpleNamespace(),
+    )
+    monkeypatch.setattr("autocoder.run._github_auth_token", lambda rt: None)
+    monkeypatch.setattr("autocoder.run.allowed_attachment_hosts_for_repo_host", lambda host: {"example.com"})
+
+    with pytest.raises(RuntimeError, match="symlink"):
+        _sync_issue_author_attachments(rt=rt, issue=issue, pr=None, worktree_dir=worktree)
+    assert list(outside.iterdir()) == []
+
+
+def test_sync_issue_author_attachments_ignores_symlinked_manifest_target(
+    tmp_path: Path,
+    monkeypatch,  # type: ignore[no-untyped-def]
+) -> None:
+    worktree = tmp_path / "worktree"
+    artifacts_dir = worktree / ".autocoder" / "artifacts"
+    artifacts_dir.mkdir(parents=True)
+    outside = tmp_path / "secret.txt"
+    outside.write_text("do-not-touch", encoding="utf-8")
+    (artifacts_dir / "escape.txt").symlink_to(outside)
+    manifest_path = artifacts_dir / "attachments-manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "issue_author": "trusted-user",
+                "issue_number": 1,
+                "downloaded": [
+                    {
+                        "url": "https://example.com/old.txt",
+                        "path": ".autocoder/artifacts/escape.txt",
+                        "size_bytes": 12,
+                    }
+                ],
+                "skipped_urls": [],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    issue = IssueDetail(
+        number=1,
+        title="t",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        body="",
+        labels=("autocoder",),
+        comments=(),
+    )
+    rt = SimpleNamespace(
+        repo=SimpleNamespace(host="github.com"),
+        cfg=SimpleNamespace(mentions=(), allowed_github_logins=("trusted-user",)),
+        gh=SimpleNamespace(),
+        runner=SimpleNamespace(),
+    )
+    monkeypatch.setattr("autocoder.run._github_auth_token", lambda rt: None)
+    monkeypatch.setattr("autocoder.run.allowed_attachment_hosts_for_repo_host", lambda host: {"example.com"})
+
+    _sync_issue_author_attachments(rt=rt, issue=issue, pr=None, worktree_dir=worktree)
+
+    assert outside.exists()
+    assert outside.read_text(encoding="utf-8") == "do-not-touch"
+    assert json.loads(manifest_path.read_text(encoding="utf-8"))["downloaded"] == []
+
+
+def test_maybe_run_codex_rejects_symlinked_plan_dir(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    worktree = tmp_path / "worktree"
+    (worktree / ".autocoder" / "artifacts").mkdir(parents=True)
+    outside = tmp_path / "outside-plan"
+    outside.mkdir()
+    (worktree / ".autocoder" / "plan").symlink_to(outside, target_is_directory=True)
+    issue = IssueDetail(
+        number=1,
+        title="t",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        body="body",
+        labels=("autocoder",),
+        comments=(),
+    )
+    gh = _GhStub()
+    gh.view_issue = lambda **kwargs: issue
+    rt = SimpleNamespace(
+        repo=SimpleNamespace(host="github.com", full_name="owner/repo"),
+        cfg=SimpleNamespace(mentions=(), allowed_github_logins=("trusted-user",)),
+        default_branch="main",
+        state_path=tmp_path / "state.json",
+        gh=gh,
+        git=_GitStub(base_sha="aaa", head_sha="bbb"),
+        codex=SimpleNamespace(run_exec=lambda **kwargs: (_ for _ in ()).throw(AssertionError("should not run"))),
+        runner=SimpleNamespace(),
+    )
+    monkeypatch.setattr("autocoder.run._github_auth_token", lambda rt: None)
+
+    with pytest.raises(RuntimeError, match="symlink"):
+        _maybe_run_codex(
+            rt=rt,
+            issue_state=IssueState(branch="autocoder/issue-1-t", trusted_issue_body="body"),
+            issue=issue,
+            pr=None,
+            worktree_dir=worktree,
+            trigger_reasons=("issue_updated",),
+        )
+    assert list(outside.iterdir()) == []
+
+
 def test_sync_issue_author_attachments_keeps_existing_rows_when_pr_context_fetch_fails(
     tmp_path: Path,
     monkeypatch,  # type: ignore[no-untyped-def]

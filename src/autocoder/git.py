@@ -185,7 +185,14 @@ class GitClient:
         return [p for p in inspect if _has_conflict_markers(cwd / p, minimum=self._marker_minimum(cwd=cwd, rel=p))]
 
     def add_all(self, *, cwd: Path) -> None:
-        self._git(["add", "-A"], cwd=cwd)
+        self._git(["add", "-A", "--", ".", ":(exclude).autocoder", ":(exclude).env"], cwd=cwd)
+        forbidden = [
+            p
+            for p in self.staged_paths(cwd=cwd)
+            if p == ".env" or p == ".autocoder" or p.startswith(".autocoder/")
+        ]
+        if forbidden:
+            raise RuntimeError(f"refusing to stage excluded local paths: {', '.join(forbidden)}")
 
     def staged_paths(self, *, cwd: Path) -> list[str]:
         out = self._git(["diff", "--cached", "--name-only", "-z"], cwd=cwd)
@@ -302,19 +309,26 @@ def ensure_local_excludes(*, repo_dir: Path, patterns: Iterable[str]) -> None:
 def ensure_worktree_env(*, managed_clone_dir: Path, worktree_dir: Path) -> None:
     src = managed_clone_dir / ".env"
     dst = worktree_dir / ".env"
-    if dst.exists() or not src.exists():
+    if dst.exists() or dst.is_symlink() or not src.exists():
         return
 
     # Never make a secret-bearing .env file more permissive than owner read/write.
     mode = src.stat().st_mode & 0o600 or 0o600
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+        fd = os.open(dst, flags, mode)
     except FileExistsError:
         return
+    fd_owned = True
     try:
-        with src.open("rb") as source, os.fdopen(fd, "wb") as destination:
-            shutil.copyfileobj(source, destination)
-        os.chmod(dst, mode)
+        os.fchmod(fd, mode)
+        with src.open("rb") as source:
+            destination = os.fdopen(fd, "wb")
+            fd_owned = False
+            with destination:
+                shutil.copyfileobj(source, destination)
     except BaseException:
+        if fd_owned:
+            os.close(fd)
         dst.unlink(missing_ok=True)
         raise
