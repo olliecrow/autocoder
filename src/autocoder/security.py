@@ -141,14 +141,17 @@ def pr_allowed_human_activity_digest(
 _SECRET_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_-])(?:"
     r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
-    r"|AKIA[0-9A-Z]{16}|(?<![A-Za-z0-9])sk-(?![a-z]+(?:-[a-z]+)+(?![A-Za-z0-9_-]))[A-Za-z0-9_-]{20,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}|(?<![A-Za-z0-9])sk-(?![a-z]+(?:-[a-z]+)+(?![A-Za-z0-9_-]))[A-Za-z0-9_-]{20,}"
     r"|xox[abprs]-[A-Za-z0-9-]{10,}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"  # JWT
     r"|AIza[0-9A-Za-z_-]{35}|glpat-[0-9A-Za-z_-]{20,}|(?:sk|rk)_live_[0-9A-Za-z]{20,}"
     r"|(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{36}|pypi-AgEIcHlwaS5vcmc[0-9A-Za-z_-]{50,}"
     r"|(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{30,}"
     r"|https://hooks\.slack\.com/services/T[A-Za-z0-9_]+/B[A-Za-z0-9_]+/[A-Za-z0-9_]+"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----|[\s\S]*)"
+    r"|-----\s*BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?\s*-----"
+    r"(?:[\s\S]*?-----\s*END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?\s*-----|[\s\S]*)"
+    r"|----\s*BEGIN SSH2 ENCRYPTED PRIVATE KEY\s*----"
+    r"(?:[\s\S]*?----\s*END SSH2 ENCRYPTED PRIVATE KEY\s*----|[\s\S]*)"
     r")"
 )
 
@@ -178,15 +181,52 @@ def _secret_named(name: str) -> bool:
     return True
 
 
+def _parse_env_value(raw: str) -> str:
+    val = raw.strip()
+    if not val:
+        return ""
+    if val[0] in ("'", '"'):
+        quote = val[0]
+        out: list[str] = []
+        escaped = False
+        for ch in val[1:]:
+            if escaped:
+                out.append(ch)
+                escaped = False
+                continue
+            if quote == '"' and ch == "\\":
+                escaped = True
+                continue
+            if ch == quote:
+                return "".join(out)
+            out.append(ch)
+        val = val[1:]
+    if val.startswith("#"):
+        return ""
+    return re.split(r"\s+#", val, maxsplit=1)[0].strip()
+
+
 def _env_file_assignments(managed_dir: Path | None) -> list[tuple[str, str]]:
     path = managed_dir / ".env" if managed_dir is not None else None
     if path is None or not path.exists():
         return []
-    assignments = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        name, sep, value = line.partition("=")
-        if sep and name.strip() and not name.lstrip().startswith("#"):
-            assignments.append((name.strip(), value.strip().strip("\"'")))
+    assignments: list[tuple[str, str]] = []
+    text = path.read_bytes().decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        name, sep, value = stripped.partition("=")
+        if not sep:
+            continue
+        key = name.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        if not key:
+            continue
+        parsed = _parse_env_value(value)
+        if parsed:
+            assignments.append((key, parsed))
     return assignments
 
 

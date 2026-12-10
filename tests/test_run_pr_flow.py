@@ -1024,6 +1024,90 @@ def test_wrong_branch_is_rejected_before_push(tmp_path):
     assert _expected_push_branch(rt=rt, issue_state=state, issue=issue, pr=None, worktree_dir=tmp_path) == state.branch
 
 
+def test_commit_and_pr_log_lines_redact_secrets_and_home_path(tmp_path: Path, capsys) -> None:
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    env_secret = "managed-" + "env-secret-123"
+    token = "ghp_" + "M" * 25
+    home = str(Path.home())
+    (managed / ".env").write_text(f"SERVICE_KEY={env_secret}\n", encoding="utf-8")
+
+    worktree = tmp_path / "worktree"
+    (worktree / ".autocoder" / "plan").mkdir(parents=True)
+
+    git = _GitStub(base_sha="aaa", head_sha="bbb")
+    git.status_porcelain = lambda **kwargs: " M app.py\n"
+    git.add_all = lambda **kwargs: None
+    git.commit = lambda **kwargs: None
+    gh = _GhStub()
+    gh.edit_pr = lambda **kwargs: None
+    codex = _CodexStub(
+        output=CodexOutput(
+            decision="ready",
+            issue_comment_markdown="done",
+            pr_comment_markdown=None,
+            pr_title=f"fix with {token} {env_secret} {home}/proj",
+            pr_body_markdown="summary",
+            commit_message=f"commit with {token} {env_secret} {home}/proj",
+            tests_ran=(),
+        )
+    )
+    pr = PullRequestDetail(
+        7, "t", "https://example.test/pr/7", "OPEN", "now",
+        "trusted-user", "autocoder/issue-1-test", "main", False, None, "Fixes #1", (), (),
+    )
+    gh.view_pr = lambda **kwargs: pr
+    rt = SimpleNamespace(
+        repo=SimpleNamespace(host="github.com", full_name="owner/repo"),
+        cfg=SimpleNamespace(mentions=(), allowed_github_logins=("trusted-user",)),
+        default_branch="main",
+        managed_dir=managed,
+        state_path=tmp_path / "state.json",
+        git=git,
+        gh=gh,
+        codex=codex,
+        gh_login="operator",
+        runner=SimpleNamespace(),
+    )
+    issue = IssueDetail(
+        number=1,
+        title="t",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        body="body",
+        labels=("autocoder", "autocoder:claimed"),
+        comments=(
+            IssueComment(
+                id="c1",
+                author="trusted-user",
+                body="do work",
+                created_at="2026-02-13T00:00:00Z",
+                updated_at="2026-02-13T00:00:00Z",
+                url="https://example.test/issues/1#issuecomment-c1",
+            ),
+        ),
+    )
+
+    _maybe_run_codex(
+        rt=rt,
+        issue_state=IssueState(branch="autocoder/issue-1-test", pr=7),
+        issue=issue,
+        pr=pr,
+        worktree_dir=worktree,
+        trigger_reasons=("issue_updated",),
+    )
+
+    err_log = capsys.readouterr().err
+    assert "git commit created" in err_log
+    assert "updating PR metadata" in err_log
+    assert token not in err_log
+    assert env_secret not in err_log
+    assert home not in err_log
+    assert "[redacted]" in err_log
+
+
 def test_ready_run_ignores_fork_and_creates_own_pr(tmp_path):
     from dataclasses import replace
     worktree = tmp_path / 'worktree'

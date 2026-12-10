@@ -299,9 +299,12 @@ def test_pr_digest_ignores_other_allowlisted_users_when_issue_author_is_set() ->
 
 def test_secret_redaction_patterns_and_exact_values():
     from autocoder.security import redact_secrets
-    samples = ['ghp_' + 'x' * 25, 'github_pat_' + 'x' * 25, 'AKIA' + 'A' * 16,
+    samples = ['ghp_' + 'x' * 25, 'github_pat_' + 'x' * 25, 'AKIA' + 'A' * 16, 'ASIA' + 'B' * 16,
                'sk-' + 'x' * 25, 'xoxb-' + 'x' * 15,
-               '-----BEGIN PRIVATE KEY-----\nexample\n-----END PRIVATE KEY-----']
+               '-----BEGIN ' + 'PRIVATE KEY-----\nexample\n-----END ' + 'PRIVATE KEY-----',
+               '-----BEGIN PGP ' + 'PRIVATE KEY BLOCK-----\nexample\n-----END PGP ' + 'PRIVATE KEY BLOCK-----',
+               '---- BEGIN SSH2 ENCRYPTED ' + 'PRIVATE KEY ----\nexample\n---- END SSH2 ENCRYPTED ' + 'PRIVATE KEY ----',
+               '-----BEGIN SSH2 ENCRYPTED ' + 'PRIVATE KEY-----\nexample\n-----END SSH2 ENCRYPTED ' + 'PRIVATE KEY-----']
     for value in samples:
         assert redact_secrets('prefix ' + value + ' suffix') == 'prefix [redacted] suffix'
     assert redact_secrets('private-value', extra_values=['private-value']) == '[redacted]'
@@ -419,3 +422,113 @@ def test_redact_managed_env_and_secret_environment(tmp_path, monkeypatch):
     (tmp_path / '.env').write_text('CUSTOM_SETTING="' + value + '"\n')
     monkeypatch.setenv('CUSTOM_TOKEN', 'another-' + 'credential-value')
     assert redact_for_repo(value + ' another-credential-value', managed_dir=tmp_path) == '[redacted] [redacted]'
+
+
+def test_env_file_handles_inline_comments_and_non_utf8_bytes(tmp_path):
+    from autocoder.security import contains_likely_secret, redact_for_repo
+
+    unquoted_secret = 'inline-' + 'secret-999'
+    quoted_secret = 'quoted#secret-' + '888'
+    exported_secret = 'exported-' + 'token-777'
+    raw_bytes = (
+        b'# leading comment\n'
+        b'BAD_BYTES=\xff\xfeinvalid\n'
+        + f'API_TOKEN={unquoted_secret} # trailing comment\n'.encode()
+        + f'APP_SECRET="{quoted_secret}" # comment after quote\n'.encode()
+        + f'export DB_PASSWORD={exported_secret}\n'.encode()
+    )
+    (tmp_path / '.env').write_bytes(raw_bytes)
+
+    assert contains_likely_secret(unquoted_secret, managed_dir=tmp_path)
+    assert contains_likely_secret(quoted_secret, managed_dir=tmp_path)
+    assert contains_likely_secret(exported_secret, managed_dir=tmp_path)
+    out = redact_for_repo(
+        f'{unquoted_secret} {quoted_secret} {exported_secret}',
+        managed_dir=tmp_path,
+    )
+    assert out == '[redacted] [redacted] [redacted]'
+
+
+def test_command_error_and_timeout_redact_secrets_and_home_path(monkeypatch):
+    from pathlib import Path
+
+    from autocoder._runner import CmdResult, CommandError, CommandTimeout
+
+    token = 'ghp_' + 'Z' * 25
+    env_secret = 'env-' + 'secret-value-123'
+    home = str(Path.home())
+    monkeypatch.setenv('SERVICE_TOKEN', env_secret)
+
+    err = CommandError(
+        result=CmdResult(
+            args=['git', 'commit', '-m', f'path {home}/repo token {token}'],
+            returncode=1,
+            stdout=f'stdout {env_secret}',
+            stderr=f'stderr {home}/file {token}',
+        )
+    )
+    rendered = str(err)
+    assert token not in rendered
+    assert env_secret not in rendered
+    assert home not in rendered
+    assert '[redacted]' in rendered
+    assert '~/repo' in rendered
+
+    timeout = CommandTimeout(
+        argv=['gh', 'api', f'{home}/work', token],
+        timeout_s=5.0,
+        stdout=f'out {token}',
+        stderr=f'err {env_secret} {home}/x',
+    )
+    rendered_timeout = str(timeout)
+    assert token not in rendered_timeout
+    assert env_secret not in rendered_timeout
+    assert home not in rendered_timeout
+    assert '[redacted]' in rendered_timeout
+
+
+def test_run_logging_helpers_redact_nested_dicts_lists_and_commit_message_args(monkeypatch, capsys):
+    from pathlib import Path
+
+    from autocoder import run as runmod
+    from autocoder._runner import CmdResult, CommandError
+
+    token = 'ASIA' + 'A1B2C3D4E5F6G7H8'
+    home = str(Path.home())
+    monkeypatch.setenv('DEPLOY_SECRET', 'deploy-' + 'secret-555')
+    monkeypatch.setattr(runmod, '_LOG_LEVEL_NUM', 10)
+
+    nested = {
+        'outer': [f'{home}/dir', {'inner': f'tok={token}', 'env': 'deploy-' + 'secret-555'}],
+        f'key:{token}': f'{home}/k',
+    }
+    formatted = runmod._format_log_value(nested)
+    assert token not in formatted
+    assert 'deploy-' + 'secret-555' not in formatted
+    assert home not in formatted
+    assert '[redacted]' in formatted
+
+    cmd_str = runmod._format_command_for_log([
+        'git', 'commit', '-m', f'secret {token}', '--message=also-secret', f'{home}/repo',
+    ])
+    assert token not in cmd_str
+    assert 'also-secret' not in cmd_str
+    assert home not in cmd_str
+    assert '-m <redacted>' in cmd_str
+    assert '--message=<redacted>' in cmd_str
+
+    runmod._log_exception(
+        'failed',
+        CommandError(
+            result=CmdResult(
+                args=['git', 'commit', '-m', token],
+                returncode=1,
+                stdout=f'out {token}',
+                stderr=f'err {home}/f {token}',
+            )
+        ),
+    )
+    err_log = capsys.readouterr().err
+    assert token not in err_log
+    assert home not in err_log
+    assert '[redacted]' in err_log

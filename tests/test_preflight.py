@@ -87,3 +87,51 @@ def test_doctor_broad_scope_warning_and_setup_failures(monkeypatch):
     out = StringIO()
     assert preflight.run_doctor(repo_ssh_url='git@github.com:owner/repo.git', runner=_FakeRunner({}), out=out) == 1
     assert '[fail] config' in out.getvalue()
+
+
+def test_doctor_redacts_secrets_and_home_paths_in_errors(tmp_path: Path, monkeypatch) -> None:
+    token = "ghp_" + "Q" * 25
+    env_secret = "doctor-" + "secret-42"
+    home = str(Path.home())
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    (managed / ".env").write_text(f"API_SECRET={env_secret}\n", encoding="utf-8")
+
+    monkeypatch.setattr(preflight.shutil, "which", lambda tool: f"/usr/bin/{tool}")
+    monkeypatch.setattr(preflight, "load_config", lambda **kwargs: Config(allowed_github_logins=("trusted-user",)))
+    monkeypatch.setattr(preflight, "managed_clone_dir", lambda repo: managed)
+
+    repo_url = "git@github.com:owner/repo.git"
+    runner = _FakeRunner(
+        mapping={
+            ("codex", "login", "status"): CmdResult(
+                args=["codex", "login", "status"],
+                returncode=1,
+                stdout="",
+                stderr=f"failed reading {home}/.codex with {token} and {env_secret}\n",
+            ),
+            ("git", "ls-remote", "--heads", "--", repo_url): CmdResult(
+                args=["git", "ls-remote", "--heads", "--", repo_url],
+                returncode=0,
+                stdout="abc123\trefs/heads/main\n",
+                stderr="",
+            ),
+        }
+    )
+    out = StringIO()
+    rc = preflight.run_doctor(repo_ssh_url=repo_url, runner=runner, out=out)
+    text = out.getvalue()
+    assert rc == 1
+    assert token not in text
+    assert env_secret not in text
+    assert home not in text
+    assert "[redacted]" in text
+    assert "~/.codex" in text
+
+    bad_out = StringIO()
+    bad_rc = preflight.run_doctor(repo_ssh_url=f"invalid:{token} {home}", runner=runner, out=bad_out)
+    bad_text = bad_out.getvalue()
+    assert bad_rc == 2
+    assert token not in bad_text
+    assert home not in bad_text
+    assert "[redacted]" in bad_text

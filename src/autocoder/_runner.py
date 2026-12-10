@@ -8,6 +8,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from .security import redact_for_repo
+
+
+def _sanitize_exception_text(text: str) -> str:
+    return redact_for_repo((text or "").replace(str(Path.home()), "~"))
+
+
+def _format_redacted_args(args: Sequence[str]) -> list[str]:
+    return [_sanitize_exception_text(str(a)) for a in args]
+
 
 @dataclass(frozen=True)
 class CmdResult:
@@ -19,12 +29,18 @@ class CmdResult:
 
 class CommandError(RuntimeError):
     def __init__(self, *, result: CmdResult):
-        super().__init__(
-            f"command failed (exit {result.returncode}): {result.args}\n"
-            f"stdout:\n{result.stdout}\n"
-            f"stderr:\n{result.stderr}\n"
-        )
         self.result = result
+        super().__init__(self._format_message())
+
+    def _format_message(self) -> str:
+        return (
+            f"command failed (exit {self.result.returncode}): {_format_redacted_args(self.result.args)}\n"
+            f"stdout:\n{_sanitize_exception_text(self.result.stdout)}\n"
+            f"stderr:\n{_sanitize_exception_text(self.result.stderr)}\n"
+        )
+
+    def __str__(self) -> str:
+        return self._format_message()
 
 
 class CommandTimeout(RuntimeError):
@@ -36,12 +52,22 @@ class CommandTimeout(RuntimeError):
         stdout: str = "",
         stderr: str = "",
     ):
-        super().__init__(f"command timed out after {timeout_s}s: {argv}\nstdout:\n{stdout}\nstderr:\n{stderr}\n")
         # Do not assign to BaseException.args (which is used for the error message).
         self.argv = argv
         self.timeout_s = timeout_s
         self.stdout = stdout
         self.stderr = stderr
+        super().__init__(self._format_message())
+
+    def _format_message(self) -> str:
+        return (
+            f"command timed out after {self.timeout_s}s: {_format_redacted_args(self.argv)}\n"
+            f"stdout:\n{_sanitize_exception_text(self.stdout)}\n"
+            f"stderr:\n{_sanitize_exception_text(self.stderr)}\n"
+        )
+
+    def __str__(self) -> str:
+        return self._format_message()
 
 
 class Runner:

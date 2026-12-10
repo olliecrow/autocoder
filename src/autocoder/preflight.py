@@ -5,6 +5,7 @@ import re
 import shutil
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TextIO
 
 from ._runner import CommandTimeout, Runner, SubprocessRunner
@@ -16,6 +17,7 @@ from .paths import (
     repo_state_dir,
 )
 from .repo import RepoSpec, parse_repo_ssh_url
+from .security import redact_for_repo
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,11 @@ def _first_line(text: str) -> str:
     return line or "no output"
 
 
+def _sanitize_doctor_text(text: str, *, managed_dir: Path | None = None) -> str:
+    cleaned = (text or "").replace(str(Path.home()), "~")
+    return redact_for_repo(cleaned, managed_dir=managed_dir)
+
+
 def _run_command_check(
     *,
     runner: Runner,
@@ -41,17 +48,30 @@ def _run_command_check(
     argv: list[str],
     timeout_s: float = 20.0,
     pass_detail: str = "ok",
+    managed_dir: Path | None = None,
 ) -> CheckResult:
     try:
         res = runner.run(argv, check=False, timeout_s=timeout_s)
     except CommandTimeout:
-        return CheckResult(name=name, ok=False, detail=f"timed out: {' '.join(argv)}")
+        return CheckResult(
+            name=name,
+            ok=False,
+            detail=_sanitize_doctor_text(f"timed out: {' '.join(argv)}", managed_dir=managed_dir),
+        )
     except Exception as exc:
-        return CheckResult(name=name, ok=False, detail=str(exc))
+        return CheckResult(
+            name=name,
+            ok=False,
+            detail=_sanitize_doctor_text(_first_line(str(exc)), managed_dir=managed_dir),
+        )
     if res.returncode == 0:
         return CheckResult(name=name, ok=True, detail=pass_detail)
-    detail = _first_line(res.stderr) if (res.stderr or "").strip() else _first_line(res.stdout)
-    return CheckResult(name=name, ok=False, detail=detail)
+    raw_detail = _first_line(res.stderr) if (res.stderr or "").strip() else _first_line(res.stdout)
+    return CheckResult(
+        name=name,
+        ok=False,
+        detail=_sanitize_doctor_text(raw_detail, managed_dir=managed_dir),
+    )
 
 
 def _tool_check(tool: str) -> CheckResult:
@@ -106,12 +126,14 @@ def _doctor_checks(*, repo: RepoSpec, runner: Runner) -> list[CheckResult]:
             checks.append(CheckResult(f"git identity: {key}", ok, "configured" if ok else "not configured"))
         except Exception:
             checks.append(CheckResult(f"git identity: {key}", False, "unable to check"))
+    clone_dir = managed_clone_dir(repo)
     checks.append(
         _run_command_check(
             runner=runner,
             name="codex login status",
             argv=["codex", "login", "status"],
             pass_detail="authenticated",
+            managed_dir=clone_dir,
         )
     )
     checks.append(
@@ -121,6 +143,7 @@ def _doctor_checks(*, repo: RepoSpec, runner: Runner) -> list[CheckResult]:
             argv=["git", "ls-remote", "--heads", "--", repo.ssh_url],
             timeout_s=30.0,
             pass_detail=repo.ssh_url,
+            managed_dir=clone_dir,
         )
     )
     return checks
@@ -130,10 +153,11 @@ def run_doctor(*, repo_ssh_url: str, runner: Runner | None = None, out: TextIO =
     try:
         repo = parse_repo_ssh_url(repo_ssh_url)
     except ValueError as exc:
-        print(f"autocoder doctor error: {exc}", file=out)
+        print(f"autocoder doctor error: {_sanitize_doctor_text(str(exc))}", file=out)
         return 2
 
     rt = runner or SubprocessRunner()
+    clone_dir = managed_clone_dir(repo)
     checks = _doctor_checks(repo=repo, runner=rt)
     all_ok = True
 
@@ -144,7 +168,8 @@ def run_doctor(*, repo_ssh_url: str, runner: Runner | None = None, out: TextIO =
 
     for check in checks:
         state = "warn" if check.warning else "ok" if check.ok else "fail"
-        print(f"[{state}] {check.name} - {check.detail}", file=out)
+        detail = _sanitize_doctor_text(check.detail, managed_dir=clone_dir)
+        print(f"[{state}] {check.name} - {detail}", file=out)
         if not check.ok:
             all_ok = False
 
@@ -159,7 +184,7 @@ def run_dry_run(*, repo_ssh_url: str, out: TextIO = sys.stdout) -> int:
     try:
         repo = parse_repo_ssh_url(repo_ssh_url)
     except ValueError as exc:
-        print(f"autocoder dry-run error: {exc}", file=out)
+        print(f"autocoder dry-run error: {_sanitize_doctor_text(str(exc))}", file=out)
         return 2
 
     managed_dir = managed_clone_dir(repo)

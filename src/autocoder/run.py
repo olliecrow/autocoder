@@ -87,9 +87,24 @@ def _now_ts() -> str:
     return datetime.now(UTC).astimezone().isoformat(timespec="seconds")
 
 
-def _sanitize_log_text(text: str) -> str:
-    # Avoid leaking local machine paths in logs by default.
-    return (text or "").replace(str(Path.home()), "~")
+def _sanitize_log_text(text: str, *, managed_dir: Path | None = None) -> str:
+    # Avoid leaking local machine paths or secrets in logs by default.
+    cleaned = (text or "").replace(str(Path.home()), "~")
+    return redact_for_repo(cleaned, managed_dir=managed_dir)
+
+
+def _sanitize_log_obj(val: object) -> object:
+    if val is None or isinstance(val, (bool, int, float)):
+        return val
+    if isinstance(val, Path):
+        return _sanitize_log_text(str(val))
+    if isinstance(val, str):
+        return _sanitize_log_text(val)
+    if isinstance(val, (list, tuple, set, frozenset)):
+        return [_sanitize_log_obj(x) for x in val]
+    if isinstance(val, dict):
+        return {_sanitize_log_text(str(k)): _sanitize_log_obj(v) for k, v in val.items()}
+    return _sanitize_log_text(str(val))
 
 
 def _format_log_value(val: object) -> str:
@@ -100,19 +115,9 @@ def _format_log_value(val: object) -> str:
     if isinstance(val, (bool, int, float)):
         return str(val)
     if isinstance(val, (list, tuple, set, frozenset)):
-        try:
-            return json.dumps(list(val), ensure_ascii=True)
-        except TypeError:
-            return json.dumps([_sanitize_log_text(str(x)) for x in val], ensure_ascii=True)
+        return json.dumps(_sanitize_log_obj(val), ensure_ascii=True)
     if isinstance(val, dict):
-        try:
-            return json.dumps(val, ensure_ascii=True, sort_keys=True)
-        except TypeError:
-            return json.dumps(
-                {_sanitize_log_text(str(k)): _sanitize_log_text(str(v)) for k, v in val.items()},
-                ensure_ascii=True,
-                sort_keys=True,
-            )
+        return json.dumps(_sanitize_log_obj(val), ensure_ascii=True, sort_keys=True)
 
     s = _sanitize_log_text(str(val))
     if not s:
@@ -129,7 +134,7 @@ def _log(msg: str, *, level: str = "info", **fields: object) -> None:
         return
 
     kv = " ".join(f"{k}={_format_log_value(v)}" for k, v in fields.items() if v is not None)
-    line = f"{_now_ts()} [autocoder] {lvl.upper():5} {msg}"
+    line = f"{_now_ts()} [autocoder] {lvl.upper():5} {_sanitize_log_text(msg)}"
     if kv:
         line += f" {kv}"
     print(line, file=sys.stderr, flush=True)
@@ -175,6 +180,8 @@ def _format_command_for_log(args: list[str]) -> str:
         "-c",
         "--title",
         "-t",
+        "--message",
+        "-m",
     }
 
     out: list[str] = []
@@ -223,9 +230,9 @@ def _log_exception(msg: str, e: BaseException, *, level: str = "error", **fields
             **fields,
         )
         if res.stderr.strip():
-            _log("command stderr", level="debug", stderr=_truncate(res.stderr))
+            _log("command stderr", level="debug", stderr=_truncate(_sanitize_log_text(res.stderr)))
         if res.stdout.strip():
-            _log("command stdout", level="debug", stdout=_truncate(res.stdout))
+            _log("command stdout", level="debug", stdout=_truncate(_sanitize_log_text(res.stdout)))
         return
 
     if isinstance(e, CommandTimeout):
@@ -238,12 +245,12 @@ def _log_exception(msg: str, e: BaseException, *, level: str = "error", **fields
             **fields,
         )
         if (e.stderr or "").strip():
-            _log("command stderr", level="debug", stderr=_truncate(e.stderr))
+            _log("command stderr", level="debug", stderr=_truncate(_sanitize_log_text(e.stderr)))
         if (e.stdout or "").strip():
-            _log("command stdout", level="debug", stdout=_truncate(e.stdout))
+            _log("command stdout", level="debug", stdout=_truncate(_sanitize_log_text(e.stdout)))
         return
 
-    err = str(e).strip() or repr(e)
+    err = _sanitize_log_text(str(e).strip() or repr(e))
     _log(msg, level=level, exc_type=type(e).__name__, error=err, **fields)
 
 
@@ -1608,11 +1615,12 @@ def _maybe_run_codex(
         if rt.git.unresolved_conflict_paths(cwd=worktree_dir, also=issue_state.merge_conflict_paths):
             raise RuntimeError("merge still has unmerged paths after staging; restore the worktree and reply retrigger")
         msg = out.commit_message or f"issue #{issue.number}: {issue.title}"
-        rt.git.commit(cwd=worktree_dir, message=redact_for_repo(msg, managed_dir=rt.managed_dir))
+        safe_msg = redact_for_repo(msg, managed_dir=rt.managed_dir)
+        rt.git.commit(cwd=worktree_dir, message=safe_msg)
         if merging:
             issue_state.merge_conflict_paths = ()
             issue_state.merge_staged_paths = ()
-        _log("git commit created", issue=issue.number, pr=pr_number, commit_message=msg)
+        _log("git commit created", issue=issue.number, pr=pr_number, commit_message=safe_msg)
     else:
         _log("git status clean after codex; skipping commit", level="debug", issue=issue.number, pr=pr_number)
 
@@ -1709,7 +1717,12 @@ def _maybe_run_codex(
 
     # Keep PR metadata in sync.
     try:
-        _log("updating PR metadata", issue=issue.number, pr=issue_state.pr, title=pr_title)
+        _log(
+            "updating PR metadata",
+            issue=issue.number,
+            pr=issue_state.pr,
+            title=redact_for_repo(pr_title, managed_dir=rt.managed_dir),
+        )
         rt.gh.edit_pr(number=issue_state.pr, title=pr_title, body=pr_body)
         if out.pr_comment_markdown:
             rt.gh.pr_comment(number=issue_state.pr, body=_wrap_comment(out.pr_comment_markdown, redactions=redactions))
@@ -2279,7 +2292,7 @@ def run_session(*, repo_ssh_url: str) -> int:
         state = load_repo_state(state_path)
         inst = ensure_instance_id(instance_id_path())
     except (ValueError, OSError) as exc:
-        message = str(exc).replace(str(Path.home()), "~").replace("\n", " ")
+        message = _sanitize_log_text(str(exc)).replace("\n", " ")
         print(f"autocoder: error: {message}", file=sys.stderr)
         return 2
 
