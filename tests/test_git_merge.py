@@ -315,3 +315,65 @@ def test_worktree_add_prunes_stale_metadata_and_stage_merge_handles_predeleted_c
     git.commit(cwd=repo, message="resolve delete")
     assert not (repo / "gone.txt").exists()
     assert not git.merge_in_progress(cwd=repo)
+
+
+def test_outgoing_scan_streams_single_cat_file_batch_and_detects_cross_chunk_secret(
+    repo: Path,
+    monkeypatch,
+) -> None:
+    import autocoder.git as git_module
+    from autocoder.security import contains_likely_secret
+
+    monkeypatch.setattr(git_module, "_SCAN_CHUNK_BYTES", 128)
+    monkeypatch.setattr(git_module, "_SCAN_OVERLAP_BYTES", 64)
+
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    token = "ghp_" + "Z" * 32
+    # Place token directly across the 128-byte chunk boundary (with a non-word delimiter before it).
+    (repo / "a.txt").write_bytes(b"a" * 115 + b" " + token.encode("ascii") + b"\n" + b"b" * 100)
+    (repo / "b.txt").write_text("clean file one\n", encoding="utf-8")
+    (repo / "c.txt").write_text("clean file two\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "three blobs")
+
+    real_popen = git_module.subprocess.Popen
+    popen_argvs: list[list[str]] = []
+
+    def _spy_popen(argv, *args, **kwargs):
+        popen_argvs.append(list(argv))
+        return real_popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(git_module.subprocess, "Popen", _spy_popen)
+
+    git = GitClient(runner=SubprocessRunner())
+    chunks = list(git.outgoing_scan_text(cwd=repo, exclude_refs=[base]))
+
+    batch_calls = [argv for argv in popen_argvs if argv[:3] == ["git", "cat-file", "--batch"]]
+    blob_calls = [argv for argv in popen_argvs if argv[:3] == ["git", "cat-file", "blob"]]
+    assert len(batch_calls) == 1
+    assert blob_calls == []
+    assert any(contains_likely_secret(chunk) for chunk in chunks)
+
+
+def test_unresolved_conflict_paths_batches_check_attr_for_multiple_files(repo: Path) -> None:
+    _commit_file(repo, "main", "x.txt", "main-x\n")
+    _commit_file(repo, "main", "y.txt", "main-y\n")
+    _commit_file(repo, "issue", "x.txt", "issue-x\n")
+    _commit_file(repo, "issue", "y.txt", "issue-y\n")
+
+    seen_cmds: list[list[str]] = []
+    real_runner = SubprocessRunner()
+
+    class _SpyRunner(SubprocessRunner):
+        def run(self, args, **kwargs):
+            seen_cmds.append(list(args))
+            return real_runner.run(args, **kwargs)
+
+    git = GitClient(runner=_SpyRunner())
+    assert git.merge(cwd=repo, ref="main") is False
+    seen_cmds.clear()
+    unresolved = git.unresolved_conflict_paths(cwd=repo)
+    assert unresolved == ["x.txt", "y.txt"]
+    check_attr_calls = [cmd for cmd in seen_cmds if cmd[:2] == ["git", "check-attr"]]
+    assert len(check_attr_calls) == 1
+    assert "x.txt" in check_attr_calls[0] and "y.txt" in check_attr_calls[0]

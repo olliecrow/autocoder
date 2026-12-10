@@ -42,6 +42,7 @@ from .security import (
     is_allowed_human_comment,
     is_allowed_login,
     issue_allowed_human_activity_digest,
+    load_secret_values,
     normalize_login,
     pr_allowed_human_activity_digest,
     redact_for_repo,
@@ -489,6 +490,8 @@ def _sync_issue_author_attachments(
     issue: IssueDetail,
     pr: PullRequestDetail | None,
     worktree_dir: Path,
+    prefetched_pr: PullRequestDetail | None = None,
+    pr_fetch_failed: bool = False,
 ) -> None:
     issue_actor = normalize_login(issue.author)
     artifacts_dir = _ensure_worktree_autocoder_dir(worktree_dir=worktree_dir, subdir="artifacts")
@@ -499,9 +502,9 @@ def _sync_issue_author_attachments(
     manifest_path = artifacts_dir / "attachments-manifest.json"
     _reject_symlink(manifest_path, label=".autocoder/artifacts/attachments-manifest.json")
 
-    pr_full = None
-    has_complete_pr_context = pr is None
-    if pr is not None:
+    pr_full = prefetched_pr
+    has_complete_pr_context = pr is None or (prefetched_pr is not None and not pr_fetch_failed)
+    if pr is not None and prefetched_pr is None and not pr_fetch_failed:
         try:
             pr_full = rt.gh.view_pr(number=pr.number, include_comments=True)
             has_complete_pr_context = True
@@ -1009,8 +1012,11 @@ def _refuse_likely_secret_push(*, rt: _Runtime, worktree_dir: Path, branch: str)
     exclude_refs = [f"origin/{rt.default_branch}"]
     if rt.git.remote_branch_exists(cwd=rt.managed_dir, remote="origin", branch=branch):
         exclude_refs.append(f"origin/{branch}")
-    if any(contains_likely_secret(text, managed_dir=rt.managed_dir)
-           for text in rt.git.outgoing_scan_text(cwd=worktree_dir, exclude_refs=exclude_refs)):
+    secret_values = load_secret_values(managed_dir=rt.managed_dir)
+    if any(
+        contains_likely_secret(text, secret_values=secret_values)
+        for text in rt.git.outgoing_scan_text(cwd=worktree_dir, exclude_refs=exclude_refs)
+    ):
         raise RuntimeError("push blocked: outgoing commits add a likely secret. "
                            "Remove it from the local branch history, then reply retrigger")
 
@@ -1376,9 +1382,12 @@ def _prepare_trusted_thread_context(
     pr: PullRequestDetail | None,
     worktree_dir: Path,
     trusted_issue_body: str | None,
+    prefetched_pr: PullRequestDetail | None = None,
+    pr_fetch_failed: bool = False,
+    issue_has_comments: bool = False,
 ) -> Path:
     issue_full = issue
-    if not issue_full.comments:
+    if not issue_full.comments and not issue_has_comments:
         try:
             issue_full = rt.gh.view_issue(number=issue.number, include_comments=True)
         except CommandError as e:
@@ -1389,9 +1398,9 @@ def _prepare_trusted_thread_context(
                 issue=issue.number,
             )
 
-    pr_full = pr
-    pr_context_complete = pr is None
-    if pr is not None:
+    pr_full = prefetched_pr if prefetched_pr is not None else pr
+    pr_context_complete = pr is None or (prefetched_pr is not None and not pr_fetch_failed)
+    if pr is not None and prefetched_pr is None and not pr_fetch_failed:
         try:
             pr_full = rt.gh.view_pr(number=pr.number, include_comments=True)
             pr_context_complete = True
@@ -1561,14 +1570,41 @@ def _maybe_run_codex(
     worktree_dir: Path,
     trigger_reasons: tuple[str, ...],
     state: RepoState | None = None,
+    prefetched_pr: PullRequestDetail | None = None,
+    issue_has_comments: bool = False,
 ) -> None:
-    _sync_issue_author_attachments(rt=rt, issue=issue, pr=pr, worktree_dir=worktree_dir)
+    pr_full = prefetched_pr
+    pr_fetch_failed = False
+    if pr is not None and pr_full is None:
+        try:
+            pr_full = rt.gh.view_pr(number=pr.number, include_comments=True)
+        except CommandError as e:
+            pr_fetch_failed = True
+            _log_exception(
+                "unable to fetch PR comments/reviews before codex run",
+                e,
+                level="warn",
+                issue=issue.number,
+                pr=pr.number,
+            )
+
+    _sync_issue_author_attachments(
+        rt=rt,
+        issue=issue,
+        pr=pr,
+        worktree_dir=worktree_dir,
+        prefetched_pr=pr_full,
+        pr_fetch_failed=pr_fetch_failed,
+    )
     trusted_context_path = _prepare_trusted_thread_context(
         rt=rt,
         issue=issue,
         pr=pr,
         worktree_dir=worktree_dir,
         trusted_issue_body=issue_state.trusted_issue_body,
+        prefetched_pr=pr_full,
+        pr_fetch_failed=pr_fetch_failed,
+        issue_has_comments=issue_has_comments,
     )
 
     available_skills = discover_local_skills(project_root=worktree_dir)
@@ -1718,7 +1754,7 @@ def _maybe_run_codex(
             branch = issue_state.branch or "(unknown)"
             pr_line = f"- pr: #{pr.number} ({pr.url})" if pr is not None else "- pr: (none)"
             issue_for_latest = issue
-            if not issue_for_latest.comments:
+            if not issue_for_latest.comments and not issue_has_comments:
                 try:
                     issue_for_latest = rt.gh.view_issue(number=issue.number, include_comments=True)
                 except CommandError:
@@ -1779,7 +1815,7 @@ def _maybe_run_codex(
             branch = issue_state.branch or "(unknown)"
             pr_line = f"- pr: #{pr.number} ({pr.url})" if pr is not None else "- pr: (none)"
             issue_for_latest = issue
-            if not issue_for_latest.comments:
+            if not issue_for_latest.comments and not issue_has_comments:
                 try:
                     issue_for_latest = rt.gh.view_issue(number=issue.number, include_comments=True)
                 except CommandError:
@@ -1937,6 +1973,7 @@ def _maybe_run_codex(
         return
 
     # Ensure PR exists.
+    created_pr: PullRequestDetail | None = None
     if issue_state.pr is None:
         adopted = _find_or_adopt_pr(
             rt=rt,
@@ -1998,6 +2035,7 @@ def _maybe_run_codex(
                         pass
                 return
 
+            created_pr = created
             issue_state.pr = created.number
             _log("created PR", issue=issue.number, pr=created.number, url=created.url)
             rt.gh.issue_comment(
@@ -2010,15 +2048,22 @@ def _maybe_run_codex(
     if issue_state.pr is None:
         return
 
-    # Keep PR metadata in sync.
+    # Keep PR metadata in sync; skip redundant edit_pr right after create_pr when title/body match.
+    needs_pr_edit = not (
+        created_pr is not None
+        and created_pr.number == issue_state.pr
+        and created_pr.title == pr_title
+        and (created_pr.body or "").strip() == pr_body.strip()
+    )
     try:
-        _log(
-            "updating PR metadata",
-            issue=issue.number,
-            pr=issue_state.pr,
-            title=redact_for_repo(pr_title, managed_dir=rt.managed_dir),
-        )
-        rt.gh.edit_pr(number=issue_state.pr, title=pr_title, body=pr_body)
+        if needs_pr_edit:
+            _log(
+                "updating PR metadata",
+                issue=issue.number,
+                pr=issue_state.pr,
+                title=redact_for_repo(pr_title, managed_dir=rt.managed_dir),
+            )
+            rt.gh.edit_pr(number=issue_state.pr, title=pr_title, body=pr_body)
         if out.pr_comment_markdown:
             rt.gh.pr_comment(number=issue_state.pr, body=_wrap_comment(out.pr_comment_markdown, redactions=redactions))
     except CommandError as e:
@@ -2217,9 +2262,11 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
                 cleaned_up += 1
                 continue
 
+            fetched_issue_full: IssueDetail | None = None
             if _LABEL_CLAIMED not in issue_meta.labels:
                 # Re-add `autocoder:claimed` only after confirming this instance still owns the latest claim.
                 claim_check = rt.gh.view_issue(number=issue_meta.number, include_comments=True)
+                fetched_issue_full = claim_check
                 latest_claim = _latest_valid_claim(rt=rt, issue=claim_check)
                 my_id = (getattr(rt, "instance_id", "") or "").strip().lower()
                 if latest_claim is not None and latest_claim[0] != my_id:
@@ -2356,14 +2403,17 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
                 issue_state.last_seen_default_branch_sha = default_branch_sha
                 continue
 
-            issue_full = issue_meta
+            issue_full = fetched_issue_full if fetched_issue_full is not None else issue_meta
             issue_digest_cur = issue_state.last_seen_allowed_issue_digest
             pr_digest_cur = issue_state.last_seen_allowed_pr_digest
+            prefetched_pr_full: PullRequestDetail | None = None
 
             allowed_changed = default_sync_needed or local_recovery_needed
             issue_author_input_changed = False
             if meta_changed:
-                issue_full = rt.gh.view_issue(number=issue_meta.number, include_comments=True)
+                if fetched_issue_full is None:
+                    fetched_issue_full = rt.gh.view_issue(number=issue_meta.number, include_comments=True)
+                issue_full = fetched_issue_full
                 issue_digest_cur = _trusted_issue_activity_digest(
                     issue=issue_full,
                     allowed_logins=_cfg_allowed_logins(rt.cfg),
@@ -2376,10 +2426,10 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
                         or issue_state.last_seen_pr_updated_at != pr_updated_at
                     )
                     if need_pr_digest:
-                        pr_full_digest = rt.gh.view_pr(number=pr_meta.number, include_comments=True)
+                        prefetched_pr_full = rt.gh.view_pr(number=pr_meta.number, include_comments=True)
                         pr_digest_cur = _trusted_pr_activity_digest(
                             issue_author=issue_full.author,
-                            pr=pr_full_digest,
+                            pr=prefetched_pr_full,
                             allowed_logins=_cfg_allowed_logins(rt.cfg),
                         )
 
@@ -2429,7 +2479,10 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
                     trigger_reasons=tuple(trigger_reasons),
                 )
 
-            claim_context = rt.gh.view_issue(number=issue_number, include_comments=True)
+            if fetched_issue_full is None:
+                fetched_issue_full = rt.gh.view_issue(number=issue_number, include_comments=True)
+                issue_full = fetched_issue_full
+            claim_context = fetched_issue_full
             latest_claim = _latest_valid_claim(rt=rt, issue=claim_context)
             my_id = (getattr(rt, "instance_id", "") or "").strip().lower()
             if latest_claim is not None and latest_claim[0] != my_id:
@@ -2492,6 +2545,8 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
                     worktree_dir=worktree_dir,
                     trigger_reasons=tuple(trigger_reasons),
                     state=state,
+                    prefetched_pr=prefetched_pr_full,
+                    issue_has_comments=fetched_issue_full is not None,
                 )
                 # Keep a default-sync key so each default-branch SHA gets at most one sync notice.
                 if not issue_state.run_failed and not (issue_state.last_notice or "").startswith("default-sync:"):

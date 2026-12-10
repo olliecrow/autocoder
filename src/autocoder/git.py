@@ -3,17 +3,21 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import subprocess
+import tempfile
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from ._runner import CommandError, Runner
+from ._runner import CmdResult, CommandError, CommandTimeout, Runner, _stop_process_group
 
 _MAX_BLOB_BYTES = 100 * 1024 * 1024  # GitHub rejects larger files.
 _DEFAULT_MARKER_WIDTH = 7
 _LOCAL_GIT_TIMEOUT_S = 120.0
 _NETWORK_GIT_TIMEOUT_S = 300.0
 _CLONE_TIMEOUT_S = 600.0
+_SCAN_CHUNK_BYTES = 256 * 1024
+_SCAN_OVERLAP_BYTES = 4096
 
 
 def _marker_pattern(minimum: int) -> re.Pattern[bytes]:
@@ -23,14 +27,50 @@ def _marker_pattern(minimum: int) -> re.Pattern[bytes]:
     # A line of only "=" is a heading underline, not a marker.
     least = minimum if minimum > 0 else _DEFAULT_MARKER_WIDTH
     text = rf"^(?:<{{{least},}}|>{{{least},}}|\|{{{least},}})(?: |$)"
-    return re.compile(text.encode("ascii"), re.MULTILINE)
+    return re.compile(text.encode("ascii"))
 
 
 def _has_conflict_markers(path: Path, *, minimum: int = _DEFAULT_MARKER_WIDTH) -> bool:
     # A deleted file or a symlink has no marker text to check.
     if path.is_symlink() or not path.is_file():
         return False
-    return _marker_pattern(minimum).search(path.read_bytes().replace(b"\r\n", b"\n")) is not None
+    pattern = _marker_pattern(minimum)
+    with path.open("rb") as f:
+        for line in f:
+            if pattern.match(line.rstrip(b"\r\n")) is not None:
+                return True
+    return False
+
+
+def _decode_utf8_chunk(data: bytes) -> str | None:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        # A chunk boundary inside a valid UTF-8 file can split at most 3 bytes at either end.
+        start = 0
+        while start < min(3, len(data)) and (data[start] & 0xC0) == 0x80:
+            start += 1
+        end = len(data)
+        for trim in range(4):
+            if end - trim <= start:
+                return None
+            try:
+                return data[start : end - trim].decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+        return None
+
+
+def _read_exact(stream, n: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = n
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise RuntimeError("unexpected EOF while reading git cat-file --batch output")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 @dataclass(frozen=True)
@@ -194,15 +234,21 @@ class GitClient:
         out = self._git(["diff", "--name-only", "-z", "--diff-filter=U"], cwd=cwd)
         return sorted({p for p in out.split("\0") if p})
 
-    def _marker_minimum(self, *, cwd: Path, rel: str) -> int:
-        out = self._git(["check-attr", "-z", "conflict-marker-size", "--", rel], cwd=cwd)
+    def _marker_minimums(self, *, cwd: Path, rels: Sequence[str]) -> dict[str, int]:
+        if not rels:
+            return {}
+        out = self._git(["check-attr", "-z", "conflict-marker-size", "--", *rels], cwd=cwd)
         parts = out.split("\0")
-        raw = parts[2] if len(parts) >= 3 else ""
-        width = int(raw) if raw.isdigit() else _DEFAULT_MARKER_WIDTH
-        if width < 1:
-            width = _DEFAULT_MARKER_WIDTH
-        # A configured width of 10 still matches; a width below 7 must match too.
-        return min(width, _DEFAULT_MARKER_WIDTH)
+        result: dict[str, int] = {}
+        for i in range(0, len(parts) - 2, 3):
+            path_str = parts[i]
+            raw = parts[i + 2]
+            width = int(raw) if raw.isdigit() else _DEFAULT_MARKER_WIDTH
+            if width < 1:
+                width = _DEFAULT_MARKER_WIDTH
+            # A configured width of 10 still matches; a width below 7 must match too.
+            result[path_str] = min(width, _DEFAULT_MARKER_WIDTH)
+        return result
 
     def unresolved_conflict_paths(self, *, cwd: Path, also: Sequence[str] = ()) -> list[str]:
         """
@@ -217,7 +263,12 @@ class GitClient:
         if not self.merge_in_progress(cwd=cwd):
             return paths
         inspect = sorted(set(paths) | {p for p in also if p})
-        return [p for p in inspect if _has_conflict_markers(cwd / p, minimum=self._marker_minimum(cwd=cwd, rel=p))]
+        minimums = self._marker_minimums(cwd=cwd, rels=inspect)
+        return [
+            p
+            for p in inspect
+            if _has_conflict_markers(cwd / p, minimum=minimums.get(p, _DEFAULT_MARKER_WIDTH))
+        ]
 
     def add_all(self, *, cwd: Path) -> None:
         self._git(["add", "-A", "--", ".", ":(exclude).autocoder", ":(exclude).env"], cwd=cwd)
@@ -281,9 +332,88 @@ class GitClient:
     def commit(self, *, cwd: Path, message: str) -> None:
         self._git(["commit", "-m", message], cwd=cwd)
 
+    def _stream_blobs_batch(self, *, cwd: Path, blob_ids: Sequence[str]) -> Iterable[str]:
+        if not blob_ids:
+            return
+        argv = ["git", "cat-file", "--batch"]
+        with tempfile.TemporaryFile(mode="w+b") as batch_in:
+            for oid in blob_ids:
+                batch_in.write(oid.encode("ascii") + b"\n")
+            batch_in.seek(0)
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(cwd),
+                stdin=batch_in,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            assert proc.stdout is not None
+            assert proc.stderr is not None
+            completed = False
+            try:
+                for _oid in blob_ids:
+                    header_raw = proc.stdout.readline()
+                    if not header_raw:
+                        raise RuntimeError("unexpected EOF from git cat-file --batch")
+                    parts = header_raw.decode("ascii", errors="replace").strip().split()
+                    if len(parts) != 3 or parts[1] != "blob":
+                        raise RuntimeError(f"unexpected git cat-file --batch header: {parts!r}")
+                    size = int(parts[2])
+                    if size > _MAX_BLOB_BYTES:
+                        raise RuntimeError("push blocked: an outgoing file exceeds GitHub's 100 MiB file limit")
+                    remaining = size
+                    tail = b""
+                    while remaining > 0:
+                        to_read = min(_SCAN_CHUNK_BYTES, remaining)
+                        chunk = _read_exact(proc.stdout, to_read)
+                        remaining -= len(chunk)
+                        window = tail + chunk
+                        latin1 = window.decode("latin-1")
+                        yield latin1
+                        if not latin1.isascii():
+                            utf8 = _decode_utf8_chunk(window)
+                            if utf8 is not None:
+                                yield utf8
+                        tail = window[-_SCAN_OVERLAP_BYTES:] if remaining > 0 else b""
+                    # Each object payload in `git cat-file --batch` is terminated by a single LF.
+                    _read_exact(proc.stdout, 1)
+                completed = True
+            finally:
+                if not completed:
+                    _stop_process_group(proc)
+                    proc.stdout.close()
+                    proc.stderr.close()
+                else:
+                    try:
+                        returncode = proc.wait(timeout=_LOCAL_GIT_TIMEOUT_S)
+                    except subprocess.TimeoutExpired as exc:
+                        _stop_process_group(proc)
+                        stderr_bytes = proc.stderr.read()
+                        proc.stdout.close()
+                        proc.stderr.close()
+                        raise CommandTimeout(
+                            argv=argv,
+                            timeout_s=_LOCAL_GIT_TIMEOUT_S,
+                            stderr=stderr_bytes.decode("utf-8", errors="replace"),
+                        ) from exc
+                    stderr_bytes = proc.stderr.read()
+                    proc.stdout.close()
+                    proc.stderr.close()
+                    if returncode != 0:
+                        raise CommandError(
+                            result=CmdResult(
+                                args=argv,
+                                returncode=returncode,
+                                stdout="",
+                                stderr=stderr_bytes.decode("utf-8", errors="replace"),
+                            )
+                        )
+
     def outgoing_scan_text(self, *, cwd: Path, exclude_refs: Sequence[str]) -> Iterable[str]:
         """
-        Yield metadata and each new blob for scanning, one blob at a time.
+        Yield metadata and each new blob for scanning in bounded overlapped chunks via
+        a single streaming `git cat-file --batch` pass.
 
         Blobs are read as latin-1, which decodes any bytes, so binary files are scanned
         without a bypass (secret patterns are ASCII). UTF-8 text is decoded as UTF-8 too.
@@ -292,7 +422,7 @@ class GitClient:
         yield self._git(["log", "--format=%B", "--name-only", "--diff-merges=first-parent", *revisions], cwd=cwd)
         objects = self._git(["rev-list", "--objects", *revisions], cwd=cwd)
         yield objects  # Includes filenames even for empty or binary files.
-        ids = [line.split(" ", 1)[0] for line in objects.splitlines()]
+        ids = [line.split(" ", 1)[0] for line in objects.splitlines() if line.strip()]
         if not ids:
             return
         metadata = self._runner.run(
@@ -302,25 +432,15 @@ class GitClient:
             check=True,
             timeout_s=_LOCAL_GIT_TIMEOUT_S,
         ).stdout
+        blob_ids: list[str] = []
         for line in metadata.splitlines():
             oid, kind, size = line.split()
             if kind != "blob":
                 continue
             if int(size) > _MAX_BLOB_BYTES:
                 raise RuntimeError("push blocked: an outgoing file exceeds GitHub's 100 MiB file limit")
-            raw = self._runner.run(
-                ["git", "cat-file", "blob", oid],
-                cwd=cwd,
-                check=True,
-                encoding="latin-1",
-                timeout_s=_LOCAL_GIT_TIMEOUT_S,
-            ).stdout
-            yield raw
-            if not raw.isascii():
-                try:
-                    yield raw.encode("latin-1").decode("utf-8")
-                except UnicodeDecodeError:
-                    pass
+            blob_ids.append(oid)
+        yield from self._stream_blobs_batch(cwd=cwd, blob_ids=blob_ids)
 
     def push(self, *, cwd: Path, branch: str) -> None:
         self._git(

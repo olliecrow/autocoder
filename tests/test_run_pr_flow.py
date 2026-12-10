@@ -1747,3 +1747,127 @@ def test_prepare_trusted_context_omits_mutable_pr_title_and_ensure_worktree_crea
     payload = json.loads(ctx_path.read_text(encoding="utf-8"))
     assert "title" not in payload["pr"]
     assert "UNTRUSTED MUTABLE TITLE" not in ctx_path.read_text(encoding="utf-8")
+
+
+def test_maybe_run_codex_fetches_view_pr_once_and_skips_redundant_edit_pr_after_create(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    branch = "autocoder/issue-1-test"
+    issue = IssueDetail(
+        number=1,
+        title="t",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        body="desc",
+        labels=("autocoder", "autocoder:claimed"),
+        comments=(
+            IssueComment("c1", "trusted-user", "go", "2026-02-13T00:00:00Z", "2026-02-13T00:00:00Z", ""),
+        ),
+    )
+
+    # 1) Existing PR: view_pr(include_comments=True) called ONCE across attachment sync + trusted context.
+    existing_pr = PullRequestDetail(
+        number=5,
+        title="PR 5",
+        url="https://example.test/pr/5",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        head_ref_name=branch,
+        base_ref_name="main",
+        is_cross_repository=False,
+        merged_at=None,
+        body="Fixes #1",
+        comments=(),
+        reviews=(),
+    )
+    view_pr_calls: list[tuple[int, bool]] = []
+    gh1 = _GhStub()
+    gh1.view_pr = lambda *, number, include_comments=True: view_pr_calls.append((number, include_comments)) or existing_pr
+    codex_no_op = _CodexStub(output=CodexOutput("no_action", "nothing to do", None, None, None, None, ()))
+    rt1 = SimpleNamespace(
+        repo=SimpleNamespace(host="github.com", full_name="owner/repo"),
+        cfg=SimpleNamespace(mentions=(), allowed_github_logins=("trusted-user",)),
+        default_branch="main",
+        managed_dir=tmp_path / "managed",
+        state_path=tmp_path / "state.json",
+        git=_GitStub(base_sha="base", head_sha="head"),
+        gh=gh1,
+        codex=codex_no_op,
+    )
+    _maybe_run_codex(
+        rt=rt1,
+        issue_state=IssueState(branch=branch, pr=5),
+        issue=issue,
+        pr=existing_pr,
+        worktree_dir=worktree,
+        trigger_reasons=("pr_updated",),
+    )
+    assert view_pr_calls == [(5, True)]
+
+    # 2) Newly created PR with matching title/body skips redundant edit_pr (while still posting pr_comment).
+    pr_title = "issue #1: exact title"
+    pr_body = "Summary\n\nFixes #1\n"
+    created_pr = PullRequestDetail(
+        number=12,
+        title=pr_title,
+        url="https://example.test/pr/12",
+        state="OPEN",
+        updated_at="2026-02-13T00:01:00Z",
+        author="trusted-user",
+        head_ref_name=branch,
+        base_ref_name="main",
+        is_cross_repository=False,
+        merged_at=None,
+        body=pr_body,
+        comments=(),
+        reviews=(),
+    )
+    pr_comments: list[tuple[int, str]] = []
+    gh2 = _GhStub()
+    gh2.list_prs = lambda **kwargs: []
+    gh2.search_open_prs_by_body_snippet = lambda **kwargs: []
+    gh2.create_pr = lambda *, title, body, base, head: created_pr
+    gh2.pr_comment = lambda *, number, body: pr_comments.append((number, body))
+    # Leave gh2.edit_pr as raising AssertionError("unexpected edit_pr in this test")!
+    codex_ready = _CodexStub(output=CodexOutput("ready", "all set", "note on PR", pr_title, "Summary", "commit", ()))
+    load_secret_calls = 0
+    import autocoder.run as runmod
+    real_load = runmod.load_secret_values
+
+    def _spy_load(*, managed_dir=None):
+        nonlocal load_secret_calls
+        load_secret_calls += 1
+        return real_load(managed_dir=managed_dir)
+
+    monkeypatch.setattr(runmod, "load_secret_values", _spy_load)
+
+    git2 = _GitStub(base_sha="base", head_sha="head")
+    git2.outgoing_scan_text = lambda *, cwd, exclude_refs: iter(["chunk1", "chunk2", "chunk3"])
+    rt2 = SimpleNamespace(
+        repo=SimpleNamespace(host="github.com", full_name="owner/repo"),
+        cfg=SimpleNamespace(mentions=(), allowed_github_logins=("trusted-user",)),
+        default_branch="main",
+        managed_dir=tmp_path / "managed",
+        state_path=tmp_path / "state.json",
+        git=git2,
+        gh=gh2,
+        codex=codex_ready,
+    )
+    state2 = IssueState(branch=branch, pr=None)
+    _maybe_run_codex(
+        rt=rt2,
+        issue_state=state2,
+        issue=issue,
+        pr=None,
+        worktree_dir=worktree,
+        trigger_reasons=("issue_updated",),
+    )
+    assert state2.pr == 12
+    assert len(pr_comments) == 1
+    assert load_secret_calls == 1

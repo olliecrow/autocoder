@@ -244,18 +244,32 @@ def _env_file_assignments(managed_dir: Path | None) -> list[tuple[str, str]]:
     return assignments
 
 
+def load_secret_values(*, managed_dir: Path | None = None) -> tuple[str, ...]:
+    seen: set[str] = set()
+    values: list[str] = []
+    for name, value in [*os.environ.items(), *_env_file_assignments(managed_dir)]:
+        if _secret_named(name) and len(value) >= 8 and not _all_letters(value) and value not in seen:
+            seen.add(value)
+            values.append(value)
+    return tuple(values)
+
+
 def redact_for_repo(text: str, *, managed_dir: Path | None = None) -> str:
     values = [value for name, value in os.environ.items() if _secret_named(name)]
     values += [value for _name, value in _env_file_assignments(managed_dir)]
     return redact_secrets(text, extra_values=values)
 
 
-def contains_likely_secret(text: str, *, managed_dir: Path | None = None) -> bool:
+def contains_likely_secret(
+    text: str,
+    *,
+    managed_dir: Path | None = None,
+    secret_values: Iterable[str] | None = None,
+) -> bool:
     """
     Detect known token formats and values of secret-named variables (environment and `.env`).
 
     Encoded or transformed values are not detected.
     """
-    values = [value for name, value in [*os.environ.items(), *_env_file_assignments(managed_dir)]
-              if _secret_named(name) and len(value) >= 8 and not _all_letters(value)]
+    values = load_secret_values(managed_dir=managed_dir) if secret_values is None else secret_values
     return bool(_SECRET_PATTERN.search(text)) or any(value in text for value in values)
