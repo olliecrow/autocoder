@@ -338,6 +338,10 @@ def _trusted_pr_activity_digest(
         allowed_logins=allowed_logins,
         comments=[(c.id, c.author, c.updated_at, c.body) for c in pr.comments],
         reviews=[(r.id, r.author, r.submitted_at, r.state, r.body) for r in pr.reviews],
+        review_comments=[
+            (rc.id, rc.author, rc.updated_at, rc.body)
+            for rc in getattr(pr, "review_comments", ())
+        ],
         issue_author=issue_author,
     )
 
@@ -355,7 +359,7 @@ def _github_auth_token(*, rt: _Runtime) -> str | None:
     if env_tok:
         return env_tok
     try:
-        out = rt.runner.run(["gh", "auth", "token"], check=True).stdout.strip()
+        out = rt.runner.run(["gh", "auth", "token"], check=True, timeout_s=30.0).stdout.strip()
     except Exception:
         return None
     return out or None
@@ -404,6 +408,16 @@ def _issue_author_attachment_urls(
             ):
                 continue
             candidates.extend(extract_urls(r.body or ""))
+        for rc in getattr(pr, "review_comments", ()):
+            if normalize_login(rc.author) != issue_actor:
+                continue
+            if not is_allowed_human_comment(
+                author=rc.author,
+                body=rc.body,
+                allowed_logins=allowed_logins,
+            ):
+                continue
+            candidates.extend(extract_urls(rc.body or ""))
 
     out: list[str] = []
     seen: set[str] = set()
@@ -629,13 +643,25 @@ def _discover_default_branch(*, rt: _Runtime) -> str:
         if b:
             _log("discovered default branch via gh", default_branch=b)
             return b
-    except CommandError:
+    except (CommandError, CommandTimeout):
         pass
 
-    branch = rt.runner.run(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-                           cwd=rt.managed_dir, check=True).stdout.strip()
-    if branch.startswith("origin/") and branch.removeprefix("origin/"):
-        return branch.removeprefix("origin/")
+    origin_head_branch = getattr(rt.git, "origin_head_branch", None)
+    if callable(origin_head_branch):
+        branch = origin_head_branch(cwd=rt.managed_dir).strip()
+        if branch.startswith("origin/"):
+            branch = branch.removeprefix("origin/")
+        if branch:
+            return branch
+    else:
+        branch = rt.runner.run(
+            ["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            cwd=rt.managed_dir,
+            check=True,
+            timeout_s=120.0,
+        ).stdout.strip()
+        if branch.startswith("origin/") and branch.removeprefix("origin/"):
+            return branch.removeprefix("origin/")
     raise RuntimeError("unable to discover default branch via gh or git")
 
 
@@ -828,7 +854,7 @@ def _find_or_adopt_pr(*, rt: _Runtime, issue_state: IssueState, issue_number: in
     if not issue_state.branch:
         return None
     candidates = []
-    summaries = (rt.gh.list_prs(state="all", head=issue_state.branch, limit=100)
+    summaries = (rt.gh.list_prs(state="all", head=issue_state.branch)
                  if rt.git.remote_branch_exists(cwd=rt.managed_dir, remote="origin", branch=issue_state.branch) else [])
     for summary in summaries:
         if not eligible(summary):
@@ -1111,6 +1137,39 @@ def _pr_author_instruction_reviews(
     return out
 
 
+def _pr_author_instruction_review_comments(
+    *,
+    issue_author: str,
+    pr: PullRequestDetail,
+    allowed_logins: tuple[str, ...],
+) -> list[dict[str, object]]:
+    issue_actor = normalize_login(issue_author)
+    if not issue_actor:
+        return []
+
+    out: list[dict[str, object]] = []
+    for rc in getattr(pr, "review_comments", ()):
+        if normalize_login(rc.author) != issue_actor:
+            continue
+        if not is_allowed_human_comment(author=rc.author, body=rc.body, allowed_logins=allowed_logins):
+            continue
+        out.append(
+            {
+                "id": rc.id or "",
+                "url": rc.url or "",
+                "created_at": rc.created_at or "",
+                "updated_at": rc.updated_at or "",
+                "path": rc.path or "",
+                "line": rc.line,
+                "in_reply_to_id": rc.in_reply_to_id,
+                "body": rc.body or "",
+            }
+        )
+
+    out.sort(key=lambda it: (str(it["updated_at"]), str(it["id"])))
+    return out
+
+
 def _prepare_trusted_thread_context(
     *,
     rt: _Runtime,
@@ -1178,6 +1237,11 @@ def _prepare_trusted_thread_context(
                 allowed_logins=allowed_logins,
             ),
             "reviews": _pr_author_instruction_reviews(
+                issue_author=issue_full.author,
+                pr=pr_full,
+                allowed_logins=allowed_logins,
+            ),
+            "review_comments": _pr_author_instruction_review_comments(
                 issue_author=issue_full.author,
                 pr=pr_full,
                 allowed_logins=allowed_logins,
@@ -1784,7 +1848,7 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
     # Discover opted-in issues and update ownership (claim/unclaim happens via labels + claim comments).
     opted_in = [
         i
-        for i in rt.gh.list_open_issues(label=_LABEL_AUTOCODER, limit=100)
+        for i in rt.gh.list_open_issues(label=_LABEL_AUTOCODER)
         if is_allowed_login(i.author, allowed_logins=_cfg_allowed_logins(rt.cfg))
     ]
     _log("scanned opted-in issues", count=len(opted_in))

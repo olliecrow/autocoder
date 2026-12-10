@@ -96,6 +96,7 @@ def pr_allowed_human_activity_digest(
     *,
     comments: Iterable[tuple[str, str, str, str]],
     reviews: Iterable[tuple[str, str, str, str, str]] | None = None,
+    review_comments: Iterable[tuple[str, str, str, str]] | None = None,
     issue_author: str | None = None,
     allowed_logins: Iterable[str],
 ) -> str:
@@ -105,6 +106,7 @@ def pr_allowed_human_activity_digest(
     Inputs:
     - comments: iterable of (comment_id, author_login, updated_at, body)
     - reviews: iterable of (review_id, author_login, submitted_at, state, body)
+    - review_comments: iterable of (comment_id, author_login, updated_at, body)
     - issue_author: when provided, include only activity authored by this login
 
     Notes:
@@ -128,9 +130,21 @@ def pr_allowed_human_activity_digest(
                 continue
             kept_review_ids.append(rid or "")
 
+    kept_review_comment_ids: list[str] = []
+    if review_comments is not None:
+        for rcid, author, _updated_at, body in review_comments:
+            if not is_allowed_human_comment(author=author, body=body, allowed_logins=allowed_logins):
+                continue
+            if issue_actor and normalize_login(author) != issue_actor:
+                continue
+            kept_review_comment_ids.append(rcid or "")
+
     kept_comment_ids.sort()
     kept_review_ids.sort()
-    payload = {"comments": kept_comment_ids, "reviews": kept_review_ids}
+    kept_review_comment_ids.sort()
+    payload: dict[str, list[str]] = {"comments": kept_comment_ids, "reviews": kept_review_ids}
+    if kept_review_comment_ids:
+        payload["review_comments"] = kept_review_comment_ids
     return _sha256_hexdigest(payload)
 
 

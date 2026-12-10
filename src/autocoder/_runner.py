@@ -100,14 +100,32 @@ class SubprocessRunner(Runner):
         encoding: str | None = None,
     ) -> CmdResult:
         argv = list(args)
+        effective_encoding = encoding or "utf-8"
         if log_path is not None:
-            return self._run_logged(argv=argv, cwd=cwd, env=env, input_text=input_text,
-                                    timeout_s=timeout_s, check=check, log_path=log_path)
+            return self._run_logged(
+                argv=argv,
+                cwd=cwd,
+                env=env,
+                input_text=input_text,
+                timeout_s=timeout_s,
+                check=check,
+                log_path=log_path,
+                encoding=effective_encoding,
+            )
         # A new session puts the command and its children in their own process group.
-        with subprocess.Popen(argv, cwd=str(cwd) if cwd else None, env={**os.environ, **env} if env else None,
-                              stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              text=True, encoding=encoding, start_new_session=True) as proc:
+        errors = "replace" if encoding is None else "strict"
+        with subprocess.Popen(
+            argv,
+            cwd=str(cwd) if cwd else None,
+            env={**os.environ, **env} if env else None,
+            stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding=effective_encoding,
+            errors=errors,
+            start_new_session=True,
+        ) as proc:
             try:
                 stdout, stderr = proc.communicate(input_text, timeout=timeout_s)
             except BaseException as exc:
@@ -122,11 +140,16 @@ class SubprocessRunner(Runner):
             raise CommandError(result=res)
         return res
 
-    def _run_logged(self, *, argv, cwd, env, input_text, timeout_s, check, log_path):
+    def _run_logged(self, *, argv, cwd, env, input_text, timeout_s, check, log_path, encoding: str = "utf-8"):
         log_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w") as log, tempfile.TemporaryFile(mode="w+") as prompt:
+        try:
+            os.fchmod(fd, 0o600)
+            log_file = os.fdopen(fd, "w", encoding=encoding, errors="replace")
+        except BaseException:
+            os.close(fd)
+            raise
+        with log_file as log, tempfile.TemporaryFile(mode="w+", encoding=encoding, errors="replace") as prompt:
             prompt.write(input_text or "")
             prompt.seek(0)
             proc = subprocess.Popen(argv, cwd=cwd, env={**os.environ, **env} if env else None,

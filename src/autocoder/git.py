@@ -11,6 +11,9 @@ from ._runner import CommandError, Runner
 
 _MAX_BLOB_BYTES = 100 * 1024 * 1024  # GitHub rejects larger files.
 _DEFAULT_MARKER_WIDTH = 7
+_LOCAL_GIT_TIMEOUT_S = 120.0
+_NETWORK_GIT_TIMEOUT_S = 300.0
+_CLONE_TIMEOUT_S = 600.0
 
 
 def _marker_pattern(minimum: int) -> re.Pattern[bytes]:
@@ -40,8 +43,15 @@ class GitClient:
     def __init__(self, *, runner: Runner):
         self._runner = runner
 
-    def _git(self, args: Sequence[str], *, cwd: Path, check: bool = True) -> str:
-        res = self._runner.run(["git", *args], cwd=cwd, check=check)
+    def _git(
+        self,
+        args: Sequence[str],
+        *,
+        cwd: Path,
+        check: bool = True,
+        timeout_s: float = _LOCAL_GIT_TIMEOUT_S,
+    ) -> str:
+        res = self._runner.run(["git", *args], cwd=cwd, check=check, timeout_s=timeout_s)
         return res.stdout
 
     def is_git_repo(self, path: Path) -> bool:
@@ -49,10 +59,20 @@ class GitClient:
 
     def clone(self, *, repo_url: str, dest: Path) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        self._runner.run(["git", "clone", "--", repo_url, str(dest)], check=True)
+        self._runner.run(
+            ["git", "clone", "--", repo_url, str(dest)],
+            check=True,
+            timeout_s=_CLONE_TIMEOUT_S,
+        )
 
     def fetch(self, *, cwd: Path) -> None:
-        self._git(["fetch", "--prune", "origin"], cwd=cwd)
+        self._git(["fetch", "--prune", "origin"], cwd=cwd, timeout_s=_NETWORK_GIT_TIMEOUT_S)
+
+    def origin_head_branch(self, *, cwd: Path) -> str:
+        branch = self._git(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], cwd=cwd).strip()
+        if branch.startswith("origin/") and branch.removeprefix("origin/"):
+            return branch.removeprefix("origin/")
+        return ""
 
     def remote_set_url(self, *, cwd: Path, name: str, url: str) -> None:
         self._git(["remote", "set-url", "--", name, url], cwd=cwd)
@@ -69,6 +89,7 @@ class GitClient:
             ["git", "show-ref", "--verify", "--quiet", "--", f"refs/heads/{branch}"],
             cwd=cwd,
             check=False,
+            timeout_s=_LOCAL_GIT_TIMEOUT_S,
         )
         return res.returncode == 0
 
@@ -77,6 +98,7 @@ class GitClient:
             ["git", "show-ref", "--verify", "--quiet", "--", f"refs/remotes/{remote}/{branch}"],
             cwd=cwd,
             check=False,
+            timeout_s=_LOCAL_GIT_TIMEOUT_S,
         )
         return res.returncode == 0
 
@@ -89,6 +111,8 @@ class GitClient:
         base_ref: str,
     ) -> GitWorktree:
         worktree_path.parent.mkdir(parents=True, exist_ok=True)
+        # Clear stale worktree registrations if a previous worktree directory vanished.
+        self.worktree_prune(repo_dir=repo_dir)
         if self.branch_exists(cwd=repo_dir, branch=branch):
             self._git(["worktree", "add", "--", str(worktree_path), branch], cwd=repo_dir)
         else:
@@ -110,7 +134,7 @@ class GitClient:
         self._git(["branch", "-D", "--", branch], cwd=cwd)
 
     def delete_remote_branch(self, *, cwd: Path, branch: str) -> None:
-        self._git(["push", "--delete", "--", "origin", branch], cwd=cwd)
+        self._git(["push", "--delete", "--", "origin", branch], cwd=cwd, timeout_s=_NETWORK_GIT_TIMEOUT_S)
 
     def current_branch(self, *, cwd: Path) -> str:
         return self._git(["branch", "--show-current"], cwd=cwd).strip()
@@ -123,7 +147,12 @@ class GitClient:
         Return True when a merge/rebase/cherry-pick/revert is in progress.
         """
         for ref in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"):
-            res = self._runner.run(["git", "rev-parse", "-q", "--verify", "--end-of-options", ref], cwd=cwd, check=False)
+            res = self._runner.run(
+                ["git", "rev-parse", "-q", "--verify", "--end-of-options", ref],
+                cwd=cwd,
+                check=False,
+                timeout_s=_LOCAL_GIT_TIMEOUT_S,
+            )
             if res.returncode == 0:
                 return True
 
@@ -140,7 +169,12 @@ class GitClient:
 
         Return False when the merge stopped on conflicts (left in place for resolution).
         """
-        res = self._runner.run(["git", "merge", "--no-edit", "--", ref], cwd=cwd, check=False)
+        res = self._runner.run(
+            ["git", "merge", "--no-edit", "--", ref],
+            cwd=cwd,
+            check=False,
+            timeout_s=_LOCAL_GIT_TIMEOUT_S,
+        )
         if res.returncode == 0:
             return True
         if self.merge_in_progress(cwd=cwd):
@@ -152,6 +186,7 @@ class GitClient:
             ["git", "rev-parse", "-q", "--verify", "--end-of-options", "MERGE_HEAD"],
             cwd=cwd,
             check=False,
+            timeout_s=_LOCAL_GIT_TIMEOUT_S,
         )
         return res.returncode == 0
 
@@ -223,7 +258,15 @@ class GitClient:
         so a file named `*.txt` is that one file.
         """
         if conflict_paths:
-            self._git(["--literal-pathspecs", "add", "--", *conflict_paths], cwd=cwd)
+            existing_conflicts = [p for p in conflict_paths if (cwd / p).is_symlink() or (cwd / p).exists()]
+            missing_conflicts = [p for p in conflict_paths if not ((cwd / p).is_symlink() or (cwd / p).exists())]
+            if existing_conflicts:
+                self._git(["--literal-pathspecs", "add", "--", *existing_conflicts], cwd=cwd)
+            if missing_conflicts:
+                self._git(
+                    ["--literal-pathspecs", "rm", "--cached", "--force", "--ignore-unmatch", "--", *missing_conflicts],
+                    cwd=cwd,
+                )
         self._git(["add", "-u"], cwd=cwd)
         allowed = set(conflict_paths) | set(already_staged)
         extras = self._unwanted_merge_staged(cwd=cwd, allowed=allowed)
@@ -254,7 +297,10 @@ class GitClient:
             return
         metadata = self._runner.run(
             ["git", "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
-            cwd=cwd, input_text="\n".join(ids) + "\n", check=True,
+            cwd=cwd,
+            input_text="\n".join(ids) + "\n",
+            check=True,
+            timeout_s=_LOCAL_GIT_TIMEOUT_S,
         ).stdout
         for line in metadata.splitlines():
             oid, kind, size = line.split()
@@ -262,7 +308,13 @@ class GitClient:
                 continue
             if int(size) > _MAX_BLOB_BYTES:
                 raise RuntimeError("push blocked: an outgoing file exceeds GitHub's 100 MiB file limit")
-            raw = self._runner.run(["git", "cat-file", "blob", oid], cwd=cwd, check=True, encoding="latin-1").stdout
+            raw = self._runner.run(
+                ["git", "cat-file", "blob", oid],
+                cwd=cwd,
+                check=True,
+                encoding="latin-1",
+                timeout_s=_LOCAL_GIT_TIMEOUT_S,
+            ).stdout
             yield raw
             if not raw.isascii():
                 try:
@@ -271,20 +323,30 @@ class GitClient:
                     pass
 
     def push(self, *, cwd: Path, branch: str) -> None:
-        self._git(["push", "-u", "--", "origin", f"HEAD:refs/heads/{branch}"], cwd=cwd)
+        self._git(
+            ["push", "-u", "--", "origin", f"HEAD:refs/heads/{branch}"],
+            cwd=cwd,
+            timeout_s=_NETWORK_GIT_TIMEOUT_S,
+        )
 
     def is_ancestor(self, *, cwd: Path, ancestor: str, descendant: str) -> bool:
         """
         Return True if `ancestor` is an ancestor of `descendant`.
 
-        Uses `git merge-base --is-ancestor` and treats all non-zero return codes as False.
+        Uses `git merge-base --is-ancestor`: exit 0 is True, exit 1 is False,
+        and any other non-zero exit code raises CommandError.
         """
         res = self._runner.run(
             ["git", "merge-base", "--is-ancestor", "--", ancestor, descendant],
             cwd=cwd,
             check=False,
+            timeout_s=_LOCAL_GIT_TIMEOUT_S,
         )
-        return res.returncode == 0
+        if res.returncode == 0:
+            return True
+        if res.returncode == 1:
+            return False
+        raise CommandError(result=res)
 
 
 def ensure_local_excludes(*, repo_dir: Path, patterns: Iterable[str]) -> None:

@@ -1324,3 +1324,157 @@ def test_ready_run_commits_and_pushes_codex_conflict_resolution(tmp_path: Path, 
     assert git.is_ancestor(cwd=worktree, ancestor="origin/main", descendant="HEAD")
     assert (worktree / "f.txt").read_text() == "issue\nmain\n"
     assert [body for _, body in gh.issue_comments if "merged main" in body]
+
+
+def test_pr_review_line_comments_feed_digest_and_trusted_context(tmp_path: Path) -> None:
+    from autocoder.gh import PullRequestReviewComment
+    from autocoder.run import _trusted_pr_activity_digest
+
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    issue = IssueDetail(
+        number=1,
+        title="t",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        body="initial",
+        labels=("autocoder",),
+        comments=(
+            IssueComment(
+                id="c1",
+                author="trusted-user",
+                body="start",
+                created_at="2026-02-13T00:00:00Z",
+                updated_at="2026-02-13T00:00:00Z",
+                url="https://example.test/issues/1#c1",
+            ),
+        ),
+    )
+    pr_no_rc = PullRequestDetail(
+        number=9,
+        title="PR 9",
+        url="https://example.test/pr/9",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        head_ref_name="autocoder/issue-1-t",
+        base_ref_name="main",
+        is_cross_repository=False,
+        merged_at=None,
+        body="Fixes #1",
+        comments=(),
+        reviews=(),
+        review_comments=(),
+    )
+    pr_with_rc = PullRequestDetail(
+        number=9,
+        title="PR 9",
+        url="https://example.test/pr/9",
+        state="OPEN",
+        updated_at="2026-02-13T00:05:00Z",
+        author="trusted-user",
+        head_ref_name="autocoder/issue-1-t",
+        base_ref_name="main",
+        is_cross_repository=False,
+        merged_at=None,
+        body="Fixes #1",
+        comments=(),
+        reviews=(),
+        review_comments=(
+            PullRequestReviewComment(
+                id="rc1",
+                author="trusted-user",
+                body="Fix edge case here https://github.com/user-attachments/assets/abc",
+                created_at="2026-02-13T00:04:00Z",
+                updated_at="2026-02-13T00:04:00Z",
+                url="https://example.test/pr/9#discussion_r1",
+                path="src/mod.py",
+                line=15,
+            ),
+            PullRequestReviewComment(
+                id="rc2",
+                author="other-user",
+                body="Ignore this comment",
+                created_at="2026-02-13T00:04:30Z",
+                updated_at="2026-02-13T00:04:30Z",
+                url="https://example.test/pr/9#discussion_r2",
+                path="src/mod.py",
+                line=16,
+            ),
+            PullRequestReviewComment(
+                id="rc3",
+                author="trusted-user",
+                body="[autocoder]\n\nAutomated reply",
+                created_at="2026-02-13T00:04:40Z",
+                updated_at="2026-02-13T00:04:40Z",
+                url="https://example.test/pr/9#discussion_r3",
+                path="src/mod.py",
+                line=17,
+            ),
+        ),
+    )
+
+    d1 = _trusted_pr_activity_digest(issue_author="trusted-user", pr=pr_no_rc, allowed_logins=("trusted-user", "other-user"))
+    d2 = _trusted_pr_activity_digest(issue_author="trusted-user", pr=pr_with_rc, allowed_logins=("trusted-user", "other-user"))
+    assert d1 != d2
+
+    urls = _issue_author_attachment_urls(issue=issue, pr=pr_with_rc, allowed_logins=("trusted-user", "other-user"))
+    assert urls == ("https://github.com/user-attachments/assets/abc",)
+
+    rt = SimpleNamespace(
+        cfg=SimpleNamespace(allowed_github_logins=("trusted-user", "other-user")),
+        gh=SimpleNamespace(view_pr=lambda *, number, include_comments: pr_with_rc),
+    )
+    out_path = _prepare_trusted_thread_context(
+        rt=rt,
+        issue=issue,
+        pr=pr_with_rc,
+        worktree_dir=worktree,
+        trusted_issue_body="initial",
+    )
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+    assert len(payload["pr"]["review_comments"]) == 1
+    assert payload["pr"]["review_comments"][0]["id"] == "rc1"
+    assert payload["pr"]["review_comments"][0]["path"] == "src/mod.py"
+    assert payload["pr"]["review_comments"][0]["line"] == 15
+
+
+def test_github_auth_token_timeout_and_discover_default_branch_on_timeout(tmp_path: Path, monkeypatch) -> None:
+    from autocoder._runner import CommandTimeout
+    from autocoder.run import _discover_default_branch, _github_auth_token
+
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    seen: list[tuple[list[str], float | None]] = []
+
+    class _Runner:
+        def run(self, args, *, timeout_s=None, **kwargs):
+            seen.append((list(args), timeout_s))
+            return CmdResult(args=list(args), returncode=0, stdout="tok123\n", stderr="")
+
+    rt_tok = SimpleNamespace(runner=_Runner())
+    assert _github_auth_token(rt=rt_tok) == "tok123"
+    assert seen == [(["gh", "auth", "token"], 30.0)]
+
+    rt_branch = SimpleNamespace(
+        managed_dir=tmp_path,
+        gh=SimpleNamespace(repo_default_branch=lambda: (_ for _ in ()).throw(CommandTimeout(argv=["gh"], timeout_s=60.0))),
+        git=SimpleNamespace(origin_head_branch=lambda *, cwd: "main"),
+        runner=_Runner(),
+    )
+    assert _discover_default_branch(rt=rt_branch) == "main"
+
+    # Fallback when test stub omits origin_head_branch on rt.git.
+    class _FallbackRunner:
+        def run(self, args, *, timeout_s=None, **kwargs):
+            return CmdResult(args=list(args), returncode=0, stdout="origin/develop\n", stderr="")
+
+    rt_fallback = SimpleNamespace(
+        managed_dir=tmp_path,
+        gh=SimpleNamespace(repo_default_branch=lambda: (_ for _ in ()).throw(CommandTimeout(argv=["gh"], timeout_s=60.0))),
+        git=SimpleNamespace(),
+        runner=_FallbackRunner(),
+    )
+    assert _discover_default_branch(rt=rt_fallback) == "develop"

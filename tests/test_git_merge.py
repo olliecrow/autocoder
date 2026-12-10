@@ -213,3 +213,105 @@ def test_merge_staging_treats_glob_names_as_literal_paths(repo, name):
     assert (repo / name).read_text(encoding="utf-8") == "junk\n"
     assert _git(repo, "status", "--porcelain=v1", "-uall").splitlines() == [f"?? {name}"]
     assert len(_git(repo, "rev-list", "--parents", "-n1", "HEAD").split()) == 3
+
+
+def test_subprocess_runner_utf8_under_ascii_locale_and_fchmod_error_closes_fd(tmp_path: Path, monkeypatch) -> None:
+    import os
+    import sys
+
+    runner = SubprocessRunner()
+    ascii_env = {"LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0"}
+    res = runner.run(
+        [sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read() + b'\\xff')"],
+        input_text="caf\u00e9 \u2014 ok",
+        env=ascii_env,
+    )
+    assert res.stdout.startswith("caf\u00e9 \u2014 ok")
+    assert "\ufffd" in res.stdout
+
+    log_path = tmp_path / "logged.txt"
+    runner.run(
+        [sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"],
+        input_text="caf\u00e9 \u2014 logged",
+        env=ascii_env,
+        log_path=log_path,
+    )
+    assert log_path.read_text(encoding="utf-8") == "caf\u00e9 \u2014 logged"
+
+    closed_fds: list[int] = []
+    real_close = os.close
+
+    def _boom_fchmod(fd: int, mode: int) -> None:
+        raise OSError("fchmod failed")
+
+    def _track_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "fchmod", _boom_fchmod)
+    monkeypatch.setattr(os, "close", _track_close)
+    with pytest.raises(OSError, match="fchmod failed"):
+        runner.run([sys.executable, "-c", "pass"], log_path=tmp_path / "fail.log")
+    assert len(closed_fds) == 1
+
+
+def test_is_ancestor_raises_on_non_1_exit_code_and_timeouts_passed(repo: Path) -> None:
+    from autocoder._runner import CmdResult, CommandError, Runner
+    from autocoder.git import _CLONE_TIMEOUT_S, _LOCAL_GIT_TIMEOUT_S, _NETWORK_GIT_TIMEOUT_S
+
+    git = GitClient(runner=SubprocessRunner())
+    _commit_file(repo, "main", "m.txt", "m\n")
+    assert git.is_ancestor(cwd=repo, ancestor="issue", descendant="main") is True
+    assert git.is_ancestor(cwd=repo, ancestor="main", descendant="issue") is False
+    with pytest.raises(CommandError):
+        git.is_ancestor(cwd=repo, ancestor="refs/heads/does-not-exist", descendant="HEAD")
+
+    seen_timeouts: list[tuple[list[str], float | None]] = []
+
+    class _TimeoutRunner(Runner):
+        def run(self, args, *, timeout_s=None, **kwargs) -> CmdResult:  # type: ignore[no-untyped-def]
+            argv = list(args)
+            seen_timeouts.append((argv, timeout_s))
+            stdout = "origin/main\n" if argv[:2] == ["git", "symbolic-ref"] else ""
+            return CmdResult(args=argv, returncode=0, stdout=stdout, stderr="")
+
+    mocked = GitClient(runner=_TimeoutRunner())
+    mocked.clone(repo_url="git@github.com:owner/repo.git", dest=repo / "c")
+    mocked.fetch(cwd=repo)
+    mocked.push(cwd=repo, branch="issue")
+    assert mocked.origin_head_branch(cwd=repo) == "main"
+    assert seen_timeouts[0][1] == _CLONE_TIMEOUT_S
+    assert seen_timeouts[1][1] == _NETWORK_GIT_TIMEOUT_S
+    assert seen_timeouts[2][1] == _NETWORK_GIT_TIMEOUT_S
+    assert seen_timeouts[3][1] == _LOCAL_GIT_TIMEOUT_S
+
+
+def test_worktree_add_prunes_stale_metadata_and_stage_merge_handles_predeleted_conflict(repo: Path, tmp_path: Path) -> None:
+    import shutil
+
+    git = GitClient(runner=SubprocessRunner())
+    wt1 = tmp_path / "wt-stale"
+    git.worktree_add(repo_dir=repo, worktree_path=wt1, branch="issue", base_ref="main")
+    shutil.rmtree(wt1)
+    wt2 = tmp_path / "wt-fresh"
+    git.worktree_add(repo_dir=repo, worktree_path=wt2, branch="issue", base_ref="main")
+    assert wt2.exists()
+
+    # Create a modify/delete conflict and resolve by deleting the conflicted file (even after index removal).
+    _commit_file(repo, "main", "gone.txt", "base\n")
+    _git(repo, "checkout", "-q", "-B", "del-branch", "main")
+    _commit_file(repo, "main", "gone.txt", "main-edit\n")
+    _git(repo, "checkout", "-q", "del-branch")
+    (repo / "gone.txt").unlink()
+    _git(repo, "add", "-u")
+    _git(repo, "commit", "-qm", "delete gone")
+    assert git.merge(cwd=repo, ref="main") is False
+    conflict = git.unmerged_paths(cwd=repo)
+    assert conflict == ["gone.txt"]
+    (repo / "gone.txt").unlink(missing_ok=True)
+    # Also simulate pre-removed index entry (e.g. partial retry).
+    _git(repo, "rm", "--cached", "--force", "gone.txt")
+    git.stage_merge_resolution(cwd=repo, conflict_paths=conflict, already_staged=[])
+    git.commit(cwd=repo, message="resolve delete")
+    assert not (repo / "gone.txt").exists()
+    assert not git.merge_in_progress(cwd=repo)

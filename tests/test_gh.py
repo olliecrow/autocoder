@@ -142,13 +142,22 @@ def test_all_github_text_is_redacted(monkeypatch):
 
 def test_label_bootstrap_preserves_existing_labels():
     from autocoder.gh import LabelDef
-    runner = _RecordingRunner()
-    gh = GhClient(runner=runner, repo='owner/repo')
-    gh._gh_json = lambda args: [{'name': 'existing'}]
-    gh.ensure_labels([LabelDef('existing', 'aaaaaa', 'keep'), LabelDef('missing', 'bbbbbb', 'new')])
-    assert len(runner.calls) == 1
-    assert runner.calls[0][0][3] == 'missing'
-    assert '--force' not in runner.calls[0][0]
+
+    class _LabelRunner(_RecordingRunner):
+        def run(self, args, **kwargs):
+            argv = list(args)
+            self.calls.append((argv, kwargs.get("input_text")))
+            if argv[:2] == ["gh", "api"] and "/labels?" in argv[-1]:
+                return CmdResult(args=argv, returncode=0, stdout=json.dumps([[{"name": "existing"}]]), stderr="")
+            return CmdResult(args=argv, returncode=0, stdout="", stderr="")
+
+    runner = _LabelRunner()
+    gh = GhClient(runner=runner, repo="owner/repo")
+    gh.ensure_labels([LabelDef("existing", "aaaaaa", "keep"), LabelDef("missing", "bbbbbb", "new")])
+    create_calls = [argv for argv, _ in runner.calls if argv[:3] == ["gh", "label", "create"]]
+    assert len(create_calls) == 1
+    assert create_calls[0][3] == "missing"
+    assert "--force" not in create_calls[0]
 
 
 def test_authenticated_login_reads_gh_user() -> None:
@@ -199,3 +208,184 @@ def test_unknown_cross_repository_flag_fails_closed(flag, operation):
             payload["isCrossRepository"] = flag
         pr = _pr_summary_from_json(payload)
     assert pr.is_cross_repository is (flag is not False)
+
+
+def test_gh_read_retries_transient_errors_and_timeouts_but_not_mutations() -> None:
+    from autocoder._runner import CommandError, CommandTimeout
+
+    sleeps: list[float] = []
+    attempts = {"read": 0, "mutate": 0}
+
+    class _FlakyRunner(Runner):
+        def run(self, args, *, timeout_s=None, **kwargs) -> CmdResult:  # type: ignore[no-untyped-def]
+            argv = list(args)
+            assert timeout_s == 60.0
+            if argv[:3] == ["gh", "issue", "comment"]:
+                attempts["mutate"] += 1
+                raise CommandError(result=CmdResult(args=argv, returncode=1, stdout="", stderr="502 Bad Gateway"))
+            attempts["read"] += 1
+            if attempts["read"] == 1:
+                raise CommandTimeout(argv=argv, timeout_s=60.0)
+            if attempts["read"] == 2:
+                raise CommandError(result=CmdResult(args=argv, returncode=1, stdout="", stderr="502 Bad Gateway"))
+            return CmdResult(args=argv, returncode=0, stdout="main\n", stderr="")
+
+    gh = GhClient(runner=_FlakyRunner(), repo="owner/repo", sleep=sleeps.append)
+    assert gh.repo_default_branch() == "main"
+    assert attempts["read"] == 3
+    assert sleeps == [0.5, 1.5]
+
+    sleeps.clear()
+    with pytest.raises(CommandError):
+        gh.issue_comment(number=1, body="hello")
+    assert attempts["mutate"] == 1
+    assert sleeps == []
+
+
+def test_gh_pagination_issues_prs_and_labels_with_already_exists() -> None:
+    from autocoder._runner import CommandError
+    from autocoder.gh import LabelDef
+
+    class _PaginatedRunner(Runner):
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def run(self, args, **kwargs) -> CmdResult:  # type: ignore[no-untyped-def]
+            argv = list(args)
+            self.calls.append(argv)
+            if argv[:4] == ["gh", "api", "--paginate", "--slurp"]:
+                endpoint = argv[4]
+                if "/labels?" in endpoint:
+                    page1 = [{"name": f"lbl-{i}"} for i in range(150)]
+                    page2 = [{"name": f"lbl-{i}"} for i in range(150, 220)] + [{"name": "autocoder"}]
+                    return CmdResult(args=argv, returncode=0, stdout=json.dumps([page1, page2]), stderr="")
+                if "/issues?" in endpoint:
+                    page1 = [
+                        {
+                            "number": i,
+                            "title": f"issue {i}",
+                            "html_url": f"https://github.com/owner/repo/issues/{i}",
+                            "state": "open",
+                            "updated_at": "2026-02-13T00:00:00Z",
+                            "labels": [{"name": "autocoder"}],
+                            "user": {"login": "alice"},
+                        }
+                        for i in range(1, 101)
+                    ]
+                    page2 = [
+                        {
+                            "number": 101,
+                            "title": "issue 101",
+                            "html_url": "https://github.com/owner/repo/issues/101",
+                            "state": "open",
+                            "updated_at": "2026-02-13T00:00:00Z",
+                            "labels": [{"name": "autocoder"}],
+                            "user": {"login": "alice"},
+                        },
+                        {
+                            "number": 102,
+                            "title": "pr disguised as issue",
+                            "html_url": "https://github.com/owner/repo/pull/102",
+                            "state": "open",
+                            "updated_at": "2026-02-13T00:00:00Z",
+                            "labels": [{"name": "autocoder"}],
+                            "user": {"login": "alice"},
+                            "pull_request": {"url": "https://api.github.com/repos/owner/repo/pulls/102"},
+                        },
+                    ]
+                    return CmdResult(args=argv, returncode=0, stdout=json.dumps([page1, page2]), stderr="")
+                if "/pulls?" in endpoint:
+                    page1 = [
+                        {
+                            "number": 10,
+                            "title": "pr 10",
+                            "html_url": "https://github.com/owner/repo/pull/10",
+                            "state": "closed",
+                            "merged_at": "2026-02-13T01:00:00Z",
+                            "updated_at": "2026-02-13T01:00:00Z",
+                            "head": {"ref": "feat", "repo": {"full_name": "owner/repo"}},
+                            "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+                            "user": {"login": "alice"},
+                            "body": "Fixes #1",
+                        }
+                    ]
+                    page2 = [
+                        {
+                            "number": 11,
+                            "title": "fork pr",
+                            "html_url": "https://github.com/owner/repo/pull/11",
+                            "state": "open",
+                            "merged_at": None,
+                            "updated_at": "2026-02-13T02:00:00Z",
+                            "head": {"ref": "feat", "repo": {"full_name": "other/repo"}},
+                            "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+                            "user": {"login": "bob"},
+                            "body": "",
+                        }
+                    ]
+                    return CmdResult(args=argv, returncode=0, stdout=json.dumps([page1, page2]), stderr="")
+            if argv[:4] == ["gh", "label", "create", "autocoder:claimed"]:
+                raise CommandError(
+                    result=CmdResult(args=argv, returncode=1, stdout="", stderr="Validation Failed: already_exists")
+                )
+            return CmdResult(args=argv, returncode=0, stdout="", stderr="")
+
+    runner = _PaginatedRunner()
+    gh = GhClient(runner=runner, repo="owner/repo", sleep=lambda _: None)
+
+    gh.ensure_labels(
+        [
+            LabelDef("autocoder", "0E8A16", "opt-in"),
+            LabelDef("autocoder:claimed", "1D76DB", "claimed"),
+        ]
+    )
+    issues = gh.list_open_issues(label="autocoder")
+    assert len(issues) == 101
+    assert issues[-1].number == 101
+    assert issues[-1].state == "OPEN"
+
+    prs = gh.list_prs(state="all", head="feat")
+    assert [p.number for p in prs] == [10, 11]
+    assert prs[0].state == "MERGED"
+    assert prs[0].is_cross_repository is False
+    assert prs[1].state == "OPEN"
+    assert prs[1].is_cross_repository is True
+
+
+def test_view_pr_loads_inline_review_comments_and_create_pr_guards_empty_stdout() -> None:
+    class _PrRunner(_RecordingRunner):
+        def run(self, args, **kwargs) -> CmdResult:  # type: ignore[no-untyped-def]
+            argv = list(args)
+            if argv[:4] == ["gh", "api", "--paginate", "--slurp"] and "/pulls/123/comments" in argv[4]:
+                payload = [
+                    [
+                        {
+                            "node_id": "PRRC_1",
+                            "user": {"login": "trusted-user"},
+                            "body": "Please rename this variable.",
+                            "created_at": "2026-02-13T00:01:00Z",
+                            "updated_at": "2026-02-13T00:02:00Z",
+                            "html_url": "https://github.com/owner/repo/pull/123#discussion_r1",
+                            "path": "src/app.py",
+                            "line": 42,
+                            "in_reply_to_id": None,
+                        }
+                    ]
+                ]
+                return CmdResult(args=argv, returncode=0, stdout=json.dumps(payload), stderr="")
+            if argv[:3] == ["gh", "pr", "create"]:
+                return CmdResult(args=argv, returncode=0, stdout="   \n", stderr="")
+            return super().run(args, **kwargs)
+
+    gh = GhClient(runner=_PrRunner(), repo="owner/repo")
+    pr = gh.view_pr(number=123, include_comments=True)
+    assert len(pr.review_comments) == 1
+    rc = pr.review_comments[0]
+    assert rc.id == "PRRC_1"
+    assert rc.author == "trusted-user"
+    assert rc.path == "src/app.py"
+    assert rc.line == 42
+    assert rc.body == "Please rename this variable."
+
+    with pytest.raises(RuntimeError, match="no PR URL"):
+        gh.create_pr(title="t", body="b", base="main", head="branch")
