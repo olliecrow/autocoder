@@ -967,7 +967,7 @@ def test_git_client_uses_option_delimiters(tmp_path):
 
     git = GitClient(runner=SimpleNamespace(run=_run))
     git.clone(repo_url='git@github.com:owner/repo.git', dest=tmp_path / 'clone')
-    git.remote_set_url(cwd=tmp_path, name='origin', url='git@github.com:owner/repo.git')
+    git.remote_get_url(cwd=tmp_path, name='origin')
     git.rev_parse(cwd=tmp_path, rev='HEAD')
     git.worktree_add(repo_dir=tmp_path, worktree_path=tmp_path / 'wt', branch='autocoder/issue-1-a', base_ref='origin/main')
     git.worktree_remove(repo_dir=tmp_path, worktree_path=tmp_path / 'wt')
@@ -976,7 +976,7 @@ def test_git_client_uses_option_delimiters(tmp_path):
     git.is_ancestor(cwd=tmp_path, ancestor='origin/main', descendant='refs/heads/autocoder/issue-1-a')
 
     assert ['git', 'clone', '--', 'git@github.com:owner/repo.git', str(tmp_path / 'clone')] in calls
-    assert ['git', 'remote', 'set-url', '--', 'origin', 'git@github.com:owner/repo.git'] in calls
+    assert ['git', 'remote', 'get-url', '--', 'origin'] in calls
     assert ['git', 'rev-parse', '--verify', '--end-of-options', 'HEAD'] in calls
     assert ['git', 'worktree', 'add', '-b', 'autocoder/issue-1-a', '--', str(tmp_path / 'wt'), 'origin/main'] in calls
     assert ['git', 'worktree', 'remove', '--force', '--', str(tmp_path / 'wt')] in calls

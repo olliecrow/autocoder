@@ -80,13 +80,20 @@ def discover_local_skills(
     project_root: Path | None = None,
     max_scan: int = 400,
 ) -> tuple[LocalSkill, ...]:
+    if max_scan <= 0:
+        return ()
+
     found: list[LocalSkill] = []
     seen_paths: set[str] = set()
 
     for root in _candidate_skill_roots(env=env, home=home, project_root=project_root):
         if not root.is_dir():
             continue
-        for skill_file in sorted(root.rglob("SKILL.md")):
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames.sort()
+            if "SKILL.md" not in filenames:
+                continue
+            skill_file = Path(dirpath) / "SKILL.md"
             key = str(skill_file.resolve(strict=False))
             if key in seen_paths:
                 continue

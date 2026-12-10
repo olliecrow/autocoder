@@ -184,6 +184,72 @@ def _pr_summary_from_json(it: dict[str, Any], *, repo: str | None = None) -> Pul
     )
 
 
+def _pr_detail_from_json(
+    it: dict[str, Any],
+    *,
+    include_comments: bool,
+    raw_review_comments: Iterable[dict[str, Any]] = (),
+) -> PullRequestDetail:
+    comments: list[PullRequestComment] = []
+    reviews: list[PullRequestReview] = []
+    review_comments: list[PullRequestReviewComment] = []
+    if include_comments:
+        for c in (it.get("comments") or []):
+            comments.append(
+                PullRequestComment(
+                    id=c.get("id") or "",
+                    author=(c.get("author") or {}).get("login", ""),
+                    body=c.get("body") or "",
+                    created_at=c.get("createdAt") or "",
+                    updated_at=c.get("updatedAt") or "",
+                    url=c.get("url") or "",
+                )
+            )
+        for r in (it.get("reviews") or []):
+            reviews.append(
+                PullRequestReview(
+                    id=r.get("id") or "",
+                    author=(r.get("author") or {}).get("login", ""),
+                    body=r.get("body") or "",
+                    submitted_at=r.get("submittedAt") or "",
+                    state=r.get("state") or "",
+                )
+            )
+        for rc in raw_review_comments:
+            line = rc.get("line") if rc.get("line") is not None else rc.get("original_line")
+            reply_to = rc.get("in_reply_to_id")
+            review_comments.append(
+                PullRequestReviewComment(
+                    id=str(rc.get("node_id") or rc.get("id") or ""),
+                    author=(rc.get("user") or rc.get("author") or {}).get("login", ""),
+                    body=rc.get("body") or "",
+                    created_at=rc.get("created_at") or rc.get("createdAt") or "",
+                    updated_at=rc.get("updated_at") or rc.get("updatedAt") or "",
+                    url=rc.get("html_url") or rc.get("url") or "",
+                    path=rc.get("path") or "",
+                    line=int(line) if isinstance(line, int) else None,
+                    in_reply_to_id=str(reply_to) if reply_to is not None else None,
+                )
+            )
+
+    return PullRequestDetail(
+        number=it["number"],
+        title=it["title"],
+        url=it["url"],
+        state=it["state"],
+        updated_at=it["updatedAt"],
+        author=(it.get("author") or {}).get("login", ""),
+        head_ref_name=it["headRefName"],
+        base_ref_name=it["baseRefName"],
+        is_cross_repository=it.get("isCrossRepository") is not False,
+        merged_at=it.get("mergedAt"),
+        body=it.get("body") or "",
+        comments=tuple(comments),
+        reviews=tuple(reviews),
+        review_comments=tuple(review_comments),
+    )
+
+
 class GhClient:
     def __init__(
         self,
@@ -479,67 +545,15 @@ class GhClient:
             fields.append("reviews")
 
         it = self._gh_json(["pr", "view", str(number), "--json", ",".join(fields)])
-
-        comments: list[PullRequestComment] = []
-        reviews: list[PullRequestReview] = []
-        review_comments: list[PullRequestReviewComment] = []
+        raw_review_comments: list[dict[str, Any]] = []
         if include_comments:
-            for c in (it.get("comments") or []):
-                comments.append(
-                    PullRequestComment(
-                        id=c.get("id") or "",
-                        author=(c.get("author") or {}).get("login", ""),
-                        body=c.get("body") or "",
-                        created_at=c.get("createdAt") or "",
-                        updated_at=c.get("updatedAt") or "",
-                        url=c.get("url") or "",
-                    )
-                )
-            for r in (it.get("reviews") or []):
-                reviews.append(
-                    PullRequestReview(
-                        id=r.get("id") or "",
-                        author=(r.get("author") or {}).get("login", ""),
-                        body=r.get("body") or "",
-                        submitted_at=r.get("submittedAt") or "",
-                        state=r.get("state") or "",
-                    )
-                )
             raw_review_comments = self._gh_api_paginated(
                 f"repos/{self._repo}/pulls/{number}/comments?per_page=100"
             )
-            for rc in raw_review_comments:
-                line = rc.get("line") if rc.get("line") is not None else rc.get("original_line")
-                reply_to = rc.get("in_reply_to_id")
-                review_comments.append(
-                    PullRequestReviewComment(
-                        id=str(rc.get("node_id") or rc.get("id") or ""),
-                        author=(rc.get("user") or rc.get("author") or {}).get("login", ""),
-                        body=rc.get("body") or "",
-                        created_at=rc.get("created_at") or rc.get("createdAt") or "",
-                        updated_at=rc.get("updated_at") or rc.get("updatedAt") or "",
-                        url=rc.get("html_url") or rc.get("url") or "",
-                        path=rc.get("path") or "",
-                        line=int(line) if isinstance(line, int) else None,
-                        in_reply_to_id=str(reply_to) if reply_to is not None else None,
-                    )
-                )
-
-        return PullRequestDetail(
-            number=it["number"],
-            title=it["title"],
-            url=it["url"],
-            state=it["state"],
-            updated_at=it["updatedAt"],
-            author=(it.get("author") or {}).get("login", ""),
-            head_ref_name=it["headRefName"],
-            base_ref_name=it["baseRefName"],
-            is_cross_repository=it.get("isCrossRepository") is not False,
-            merged_at=it.get("mergedAt"),
-            body=it.get("body") or "",
-            comments=tuple(comments),
-            reviews=tuple(reviews),
-            review_comments=tuple(review_comments),
+        return _pr_detail_from_json(
+            it,
+            include_comments=include_comments,
+            raw_review_comments=raw_review_comments,
         )
 
     def create_pr(self, *, title: str, body: str, base: str, head: str) -> PullRequestDetail:
@@ -573,22 +587,7 @@ class GhClient:
                 "number,title,url,state,updatedAt,author,headRefName,baseRefName,isCrossRepository,mergedAt,body",
             ]
         )
-        return PullRequestDetail(
-            number=it["number"],
-            title=it["title"],
-            url=it["url"],
-            state=it["state"],
-            updated_at=it["updatedAt"],
-            author=(it.get("author") or {}).get("login", ""),
-            head_ref_name=it["headRefName"],
-            base_ref_name=it["baseRefName"],
-            is_cross_repository=it.get("isCrossRepository") is not False,
-            merged_at=it.get("mergedAt"),
-            body=it.get("body") or "",
-            comments=tuple(),
-            reviews=tuple(),
-            review_comments=tuple(),
-        )
+        return _pr_detail_from_json(it, include_comments=False)
 
     def edit_pr(self, *, number: int, title: str | None = None, body: str | None = None) -> None:
         args = ["pr", "edit", str(number)]

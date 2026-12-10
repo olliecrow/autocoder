@@ -53,6 +53,9 @@ def test_cli_completion_prints_script(shell: str, capsys: pytest.CaptureFixture[
     out = capsys.readouterr().out
     assert rc == 0
     assert "autocoder" in out
+    assert "help:show help text" not in out
+    assert 'commands="run doctor dry-run completion help"' not in out
+    assert " help" not in out
 
 
 def test_parser_help_mentions_completion_install() -> None:

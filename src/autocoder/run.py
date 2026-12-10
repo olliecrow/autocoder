@@ -7,7 +7,7 @@ import shutil
 import signal
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,7 +19,7 @@ from .attachments import (
     extract_urls,
     is_allowed_attachment_url,
 )
-from .claim import parse_claim_comment
+from .claim import AUTOCODER_COMMENT_PREFIX, parse_claim_comment
 from .codex import CodexClient
 from .config import Config, load_config
 from .gh import GhClient, IssueDetail, IssueSummary, LabelDef, PullRequestDetail
@@ -56,8 +56,6 @@ _ATTACHMENT_TOTAL_CAP_BYTES = 200 * 1024 * 1024
 _LABEL_AUTOCODER = "autocoder"
 _LABEL_CLAIMED = "autocoder:claimed"
 _LABEL_NEEDS_INFO = "autocoder:needs-info"
-
-_AUTOCODER_PREFIX = "[autocoder]\n\n"
 
 
 _LOG_LEVELS: dict[str, int] = {
@@ -267,6 +265,39 @@ def _sanitize_for_github(text: str, *, redactions: Iterable[str]) -> str:
     return out
 
 
+def _comment_redactions(*, rt: _Runtime | object, worktree_dir: Path | None = None) -> list[str]:
+    redactions = [str(Path.home())]
+    managed_dir = getattr(rt, "managed_dir", None)
+    if managed_dir is not None:
+        redactions.append(str(managed_dir))
+    if worktree_dir is not None:
+        redactions.append(str(worktree_dir))
+    return redactions
+
+
+def _format_status_comment(
+    *,
+    headline: str,
+    branch: str | None,
+    pr_line: str,
+    sections: Sequence[tuple[str, Sequence[str]]] = (),
+    footer: str | None = None,
+) -> str:
+    lines: list[str] = [
+        headline,
+        "",
+        "context:",
+        f"- branch: {branch or '(unknown)'}",
+        pr_line,
+    ]
+    for heading, items in sections:
+        lines.extend(["", f"{heading}:"])
+        lines.extend(items if items else ["- (none)"])
+    if footer:
+        lines.extend(["", footer])
+    return "\n".join(lines)
+
+
 def _wrap_comment(body_markdown: str, *, mentions: Iterable[str] = (), redactions: Iterable[str] = ()) -> str:
     body_markdown = _sanitize_for_github(body_markdown, redactions=redactions).strip()
 
@@ -285,8 +316,22 @@ def _wrap_comment(body_markdown: str, *, mentions: Iterable[str] = (), redaction
 
     mention_line = " ".join(mention_list).strip()
     if mention_line:
-        return f"{_AUTOCODER_PREFIX}{mention_line}\n\n{body_markdown}".strip() + "\n"
-    return f"{_AUTOCODER_PREFIX}{body_markdown}".strip() + "\n"
+        return f"{AUTOCODER_COMMENT_PREFIX}{mention_line}\n\n{body_markdown}".strip() + "\n"
+    return f"{AUTOCODER_COMMENT_PREFIX}{body_markdown}".strip() + "\n"
+
+
+def _is_trusted_issue_author_entry(
+    *,
+    author: str,
+    body: str,
+    issue_actor: str,
+    allowed_logins: Iterable[str],
+) -> bool:
+    return bool(issue_actor) and normalize_login(author) == issue_actor and is_allowed_human_comment(
+        author=author,
+        body=body,
+        allowed_logins=allowed_logins,
+    )
 
 
 def _latest_allowed_human_comments(
@@ -302,8 +347,12 @@ def _latest_allowed_human_comments(
     allowed = [
         c
         for c in issue.comments
-        if is_allowed_human_comment(author=c.author, body=c.body, allowed_logins=allowed_logins)
-        and normalize_login(c.author) == issue_actor
+        if _is_trusted_issue_author_entry(
+            author=c.author,
+            body=c.body,
+            issue_actor=issue_actor,
+            allowed_logins=allowed_logins,
+        )
     ]
     allowed.sort(key=lambda c: (c.updated_at or c.created_at or "", c.id))
     kept = allowed[-limit:] if limit > 0 else []
@@ -381,47 +430,23 @@ def _issue_author_attachment_urls(
 
     candidates: list[str] = []
     for c in issue.comments:
-        if normalize_login(c.author) != issue_actor:
-            continue
-        if not is_allowed_human_comment(
+        if _is_trusted_issue_author_entry(
             author=c.author,
             body=c.body,
+            issue_actor=issue_actor,
             allowed_logins=allowed_logins,
         ):
-            continue
-        candidates.extend(extract_urls(c.body or ""))
+            candidates.extend(extract_urls(c.body or ""))
 
     if pr is not None:
-        for c in pr.comments:
-            if normalize_login(c.author) != issue_actor:
-                continue
-            if not is_allowed_human_comment(
-                author=c.author,
-                body=c.body,
+        for entry in (*pr.comments, *pr.reviews, *getattr(pr, "review_comments", ())):
+            if _is_trusted_issue_author_entry(
+                author=entry.author,
+                body=entry.body,
+                issue_actor=issue_actor,
                 allowed_logins=allowed_logins,
             ):
-                continue
-            candidates.extend(extract_urls(c.body or ""))
-        for r in pr.reviews:
-            if normalize_login(r.author) != issue_actor:
-                continue
-            if not is_allowed_human_comment(
-                author=r.author,
-                body=r.body,
-                allowed_logins=allowed_logins,
-            ):
-                continue
-            candidates.extend(extract_urls(r.body or ""))
-        for rc in getattr(pr, "review_comments", ()):
-            if normalize_login(rc.author) != issue_actor:
-                continue
-            if not is_allowed_human_comment(
-                author=rc.author,
-                body=rc.body,
-                allowed_logins=allowed_logins,
-            ):
-                continue
-            candidates.extend(extract_urls(rc.body or ""))
+                candidates.extend(extract_urls(entry.body or ""))
 
     out: list[str] = []
     seen: set[str] = set()
@@ -656,7 +681,7 @@ def _sync_issue_author_attachments(
             try:
                 issue_comment(
                     number=issue.number,
-                    body=_wrap_comment("\n".join(lines), redactions=[str(Path.home())]),
+                    body=_wrap_comment("\n".join(lines), redactions=_comment_redactions(rt=rt, worktree_dir=worktree_dir)),
                 )
             except CommandError as e:
                 _log_exception(
@@ -820,6 +845,16 @@ def _branch_for_issue(*, issue_number: int, issue_title: str) -> str:
     return f"autocoder/issue-{issue_number}-{slugify(issue_title)}"
 
 
+def _remove_lock_labels(*, rt: _Runtime, issue_number: int, labels: Iterable[str]) -> None:
+    to_remove = [lab for lab in (_LABEL_CLAIMED, _LABEL_NEEDS_INFO) if lab in labels]
+    if not to_remove:
+        return
+    try:
+        rt.gh.issue_remove_labels(number=issue_number, labels=to_remove)
+    except CommandError:
+        pass
+
+
 def _claim_issue(*, rt: _Runtime, issue: IssueSummary, branch: str) -> None:
     body = "\n".join(
         [
@@ -829,8 +864,7 @@ def _claim_issue(*, rt: _Runtime, issue: IssueSummary, branch: str) -> None:
             "next: reading context; will post a status update here. if clarification is needed, will ask batched questions; otherwise will start implementation.",
         ]
     )
-    redactions = [str(Path.home())]
-    rt.gh.issue_comment(number=issue.number, body=_wrap_comment(body, redactions=redactions))
+    rt.gh.issue_comment(number=issue.number, body=_wrap_comment(body, redactions=_comment_redactions(rt=rt)))
     rt.gh.issue_add_labels(number=issue.number, labels=[_LABEL_CLAIMED])
 
 
@@ -866,7 +900,7 @@ def _ensure_worktree(*, rt: _Runtime, issue_state: IssueState, issue: IssueDetai
 def _notice_once(*, rt, issue_state: IssueState, issue_number: int, key: str, body: str) -> None:
     if issue_state.last_notice == key:
         return
-    rt.gh.issue_comment(number=issue_number, body=_wrap_comment(body, redactions=[str(Path.home())]))
+    rt.gh.issue_comment(number=issue_number, body=_wrap_comment(body, redactions=_comment_redactions(rt=rt)))
     issue_state.last_notice = key
 
 
@@ -1231,27 +1265,55 @@ def _post_acknowledgement(
     if not relevant:
         return
 
-    trigger_block = "\n".join(f"- {r}" for r in relevant)
     pr_line = f"- pr: #{pr_number}" if pr_number is not None else "- pr: (none)"
-    body_md = "\n".join(
-        [
-            ":eyes: update received. reviewing now.",
-            "",
-            "context:",
-            f"- branch: {branch or '(unknown)'}",
-            pr_line,
-            "",
-            "why you are seeing this update:",
-            trigger_block,
-        ]
+    body_md = _format_status_comment(
+        headline=":eyes: update received. reviewing now.",
+        branch=branch,
+        pr_line=pr_line,
+        sections=[("why you are seeing this update", [f"- {r}" for r in relevant])],
     )
     rt.gh.issue_comment(
         number=issue_number,
         body=_wrap_comment(
             body_md,
-            redactions=[str(Path.home())],
+            redactions=_comment_redactions(rt=rt),
         ),
     )
+
+
+def _trusted_comments_payload(
+    *,
+    comments: Iterable[object],
+    issue_author: str,
+    allowed_logins: tuple[str, ...],
+) -> list[dict[str, str]]:
+    issue_actor = normalize_login(issue_author)
+    if not issue_actor:
+        return []
+
+    out: list[dict[str, str]] = []
+    for c in comments:
+        author = getattr(c, "author", "")
+        body = getattr(c, "body", "")
+        if not _is_trusted_issue_author_entry(
+            author=author,
+            body=body,
+            issue_actor=issue_actor,
+            allowed_logins=allowed_logins,
+        ):
+            continue
+        out.append(
+            {
+                "id": getattr(c, "id", "") or "",
+                "url": getattr(c, "url", "") or "",
+                "created_at": getattr(c, "created_at", "") or "",
+                "updated_at": getattr(c, "updated_at", "") or "",
+                "body": body or "",
+            }
+        )
+
+    out.sort(key=lambda it: (it["updated_at"], it["id"]))
+    return out
 
 
 def _issue_author_instruction_comments(
@@ -1259,28 +1321,11 @@ def _issue_author_instruction_comments(
     issue: IssueDetail,
     allowed_logins: tuple[str, ...],
 ) -> list[dict[str, str]]:
-    issue_actor = normalize_login(issue.author)
-    if not issue_actor:
-        return []
-
-    out: list[dict[str, str]] = []
-    for c in issue.comments:
-        if normalize_login(c.author) != issue_actor:
-            continue
-        if not is_allowed_human_comment(author=c.author, body=c.body, allowed_logins=allowed_logins):
-            continue
-        out.append(
-            {
-                "id": c.id or "",
-                "url": c.url or "",
-                "created_at": c.created_at or "",
-                "updated_at": c.updated_at or "",
-                "body": c.body or "",
-            }
-        )
-
-    out.sort(key=lambda it: (it["updated_at"], it["id"]))
-    return out
+    return _trusted_comments_payload(
+        comments=issue.comments,
+        issue_author=issue.author,
+        allowed_logins=allowed_logins,
+    )
 
 
 def _pr_author_instruction_comments(
@@ -1289,28 +1334,11 @@ def _pr_author_instruction_comments(
     pr: PullRequestDetail,
     allowed_logins: tuple[str, ...],
 ) -> list[dict[str, str]]:
-    issue_actor = normalize_login(issue_author)
-    if not issue_actor:
-        return []
-
-    out: list[dict[str, str]] = []
-    for c in pr.comments:
-        if normalize_login(c.author) != issue_actor:
-            continue
-        if not is_allowed_human_comment(author=c.author, body=c.body, allowed_logins=allowed_logins):
-            continue
-        out.append(
-            {
-                "id": c.id or "",
-                "url": c.url or "",
-                "created_at": c.created_at or "",
-                "updated_at": c.updated_at or "",
-                "body": c.body or "",
-            }
-        )
-
-    out.sort(key=lambda it: (it["updated_at"], it["id"]))
-    return out
+    return _trusted_comments_payload(
+        comments=pr.comments,
+        issue_author=issue_author,
+        allowed_logins=allowed_logins,
+    )
 
 
 def _pr_author_instruction_reviews(
@@ -1325,9 +1353,12 @@ def _pr_author_instruction_reviews(
 
     out: list[dict[str, str]] = []
     for r in pr.reviews:
-        if normalize_login(r.author) != issue_actor:
-            continue
-        if not is_allowed_human_comment(author=r.author, body=r.body, allowed_logins=allowed_logins):
+        if not _is_trusted_issue_author_entry(
+            author=r.author,
+            body=r.body,
+            issue_actor=issue_actor,
+            allowed_logins=allowed_logins,
+        ):
             continue
         out.append(
             {
@@ -1354,9 +1385,12 @@ def _pr_author_instruction_review_comments(
 
     out: list[dict[str, object]] = []
     for rc in getattr(pr, "review_comments", ()):
-        if normalize_login(rc.author) != issue_actor:
-            continue
-        if not is_allowed_human_comment(author=rc.author, body=rc.body, allowed_logins=allowed_logins):
+        if not _is_trusted_issue_author_entry(
+            author=rc.author,
+            body=rc.body,
+            issue_actor=issue_actor,
+            allowed_logins=allowed_logins,
+        ):
             continue
         out.append(
             {
@@ -1672,8 +1706,7 @@ def _maybe_run_codex(
             triggers=list(trigger_reasons),
         )
 
-        trigger_block = "\n".join(f"- {r}" for r in trigger_reasons) if trigger_reasons else "- (none)"
-        branch = issue_state.branch or "(unknown)"
+        trigger_items = [f"- {r}" for r in trigger_reasons]
         pr_line = f"- pr: #{pr.number} ({pr.url})" if pr is not None else "- pr: (none)"
         err_type = type(e).__name__
         err_details: list[str] = [f"- error: `{err_type}`"]
@@ -1687,31 +1720,24 @@ def _maybe_run_codex(
             msg = (str(e).strip() or "").replace("\n", " ")
             if msg:
                 err_details.append(f"- message: `{_truncate(msg, limit=300)}`")
-        body_md = "\n".join(
-            [
-                "internal error: unable to run codex.",
-                "",
-                "context:",
-                f"- branch: {branch}",
-                pr_line,
-                "",
-                "why you are seeing this update:",
-                trigger_block,
-                "",
-                "details:",
-                *err_details,
-                "",
-                "what happens next:",
-                "- if you want me to retry: reply with `retrigger` (issue author only)",
-                "- if this keeps happening: restart autocoder and confirm `gh auth status` + `codex --version` locally",
-            ]
+        body_md = _format_status_comment(
+            headline="internal error: unable to run codex.",
+            branch=issue_state.branch,
+            pr_line=pr_line,
+            sections=[
+                ("why you are seeing this update", trigger_items),
+                ("details", err_details),
+                (
+                    "what happens next",
+                    [
+                        "- if you want me to retry: reply with `retrigger` (issue author only)",
+                        "- if this keeps happening: restart autocoder and confirm `gh auth status` + `codex --version` locally",
+                    ],
+                ),
+            ],
         )
 
-        redactions = [
-            str(Path.home()),
-            str(rt.managed_dir),
-            str(worktree_dir),
-        ]
+        redactions = _comment_redactions(rt=rt, worktree_dir=worktree_dir)
         rt.gh.issue_comment(
             number=issue.number,
             body=_wrap_comment(
@@ -1741,17 +1767,12 @@ def _maybe_run_codex(
         tests_ran=len(out.tests_ran),
     )
 
-    redactions = [
-        str(Path.home()),
-        str(rt.managed_dir),
-        str(worktree_dir),
-    ]
+    redactions = _comment_redactions(rt=rt, worktree_dir=worktree_dir)
 
     if out.decision == "needs_info":
         body_md = (out.issue_comment_markdown or "").strip()
         if not body_md:
-            trigger_block = "\n".join(f"- {r}" for r in trigger_reasons) if trigger_reasons else "- (none)"
-            branch = issue_state.branch or "(unknown)"
+            trigger_items = [f"- {r}" for r in trigger_reasons]
             pr_line = f"- pr: #{pr.number} ({pr.url})" if pr is not None else "- pr: (none)"
             issue_for_latest = issue
             if not issue_for_latest.comments and not issue_has_comments:
@@ -1764,30 +1785,32 @@ def _maybe_run_codex(
                 allowed_logins=_cfg_allowed_logins(rt.cfg),
                 limit=2,
             )
-            latest_lines = [f"- {url} (starts: `{first}`)" if url else f"- (comment url unknown) (starts: `{first}`)" for url, first in latest]
-            latest_block = "\n".join(latest_lines).strip()
-            body_md = "\n".join(
-                [
-                    "needs info to proceed (codex did not provide structured questions in its output).",
-                    "",
-                    "context:",
-                    f"- branch: {branch}",
-                    pr_line,
-                    "",
-                    "why you are seeing this update:",
-                    trigger_block,
-                    "",
-                    "latest issue-author comment(s) i can see (non-`[autocoder]`):",
-                    latest_block or "- (none)",
-                    "",
-                    "what i need from you:",
-                    "- reply with `confirm` if i should proceed with the latest instructions above",
-                    "- otherwise, restate the task and acceptance criteria in a single comment (issue author only)",
-                    "- if there are links/attachments, attach them on GitHub in an issue-author comment",
-                    "",
-                    "what happens next:",
-                    "- once you reply, i will resume automatically and post a new status update here",
-                ]
+            latest_lines = [
+                f"- {url} (starts: `{first}`)" if url else f"- (comment url unknown) (starts: `{first}`)"
+                for url, first in latest
+            ]
+            body_md = _format_status_comment(
+                headline="needs info to proceed (codex did not provide structured questions in its output).",
+                branch=issue_state.branch,
+                pr_line=pr_line,
+                sections=[
+                    ("why you are seeing this update", trigger_items),
+                    ("latest issue-author comment(s) i can see (non-`[autocoder]`)", latest_lines),
+                    (
+                        "what i need from you",
+                        [
+                            "- reply with `confirm` if i should proceed with the latest instructions above",
+                            "- otherwise, restate the task and acceptance criteria in a single comment (issue author only)",
+                            "- if there are links/attachments, attach them on GitHub in an issue-author comment",
+                        ],
+                    ),
+                    (
+                        "what happens next",
+                        [
+                            "- once you reply, i will resume automatically and post a new status update here",
+                        ],
+                    ),
+                ],
             )
         rt.gh.issue_comment(
             number=issue.number,
@@ -1811,8 +1834,7 @@ def _maybe_run_codex(
     if out.decision == "no_action":
         body_md = (out.issue_comment_markdown or "").strip()
         if not body_md:
-            trigger_block = "\n".join(f"- {r}" for r in trigger_reasons) if trigger_reasons else "- (none)"
-            branch = issue_state.branch or "(unknown)"
+            trigger_items = [f"- {r}" for r in trigger_reasons]
             pr_line = f"- pr: #{pr.number} ({pr.url})" if pr is not None else "- pr: (none)"
             issue_for_latest = issue
             if not issue_for_latest.comments and not issue_has_comments:
@@ -1825,32 +1847,28 @@ def _maybe_run_codex(
                 allowed_logins=_cfg_allowed_logins(rt.cfg),
                 limit=2,
             )
-            latest_lines = [f"- {url} (starts: `{first}`)" if url else f"- (comment url unknown) (starts: `{first}`)" for url, first in latest]
-            latest_block = "\n".join(latest_lines).strip()
-            body_md = "\n".join(
-                [
-                    "no action taken (codex did not provide a structured status update in its output).",
-                    "",
-                    "context:",
-                    f"- branch: {branch}",
-                    pr_line,
-                    "",
-                    "latest issue-author comment(s) i can see (non-`[autocoder]`):",
-                    latest_block or "- (none)",
-                    "",
-                    "what i checked:",
-                    "- issue/PR comments + PR reviews (issue author only)",
-                    "",
-                    "why you are seeing this update:",
-                    trigger_block,
-                    "",
-                    "what happens next:",
-                    "- if you want work done: reply with a concrete task and acceptance criteria (issue author only)",
-                    "- if you already provided instructions above: reply with `retrigger` or restate them in one comment",
-                    "- if no further work is needed: remove the `autocoder` label or close the issue",
-                    "",
-                    "i will keep polling and will run again when the issue author comments/reviews or when a default-branch merge sync is needed.",
-                ]
+            latest_lines = [
+                f"- {url} (starts: `{first}`)" if url else f"- (comment url unknown) (starts: `{first}`)"
+                for url, first in latest
+            ]
+            body_md = _format_status_comment(
+                headline="no action taken (codex did not provide a structured status update in its output).",
+                branch=issue_state.branch,
+                pr_line=pr_line,
+                sections=[
+                    ("latest issue-author comment(s) i can see (non-`[autocoder]`)", latest_lines),
+                    ("what i checked", ["- issue/PR comments + PR reviews (issue author only)"]),
+                    ("why you are seeing this update", trigger_items),
+                    (
+                        "what happens next",
+                        [
+                            "- if you want work done: reply with a concrete task and acceptance criteria (issue author only)",
+                            "- if you already provided instructions above: reply with `retrigger` or restate them in one comment",
+                            "- if no further work is needed: remove the `autocoder` label or close the issue",
+                        ],
+                    ),
+                ],
+                footer="i will keep polling and will run again when the issue author comments/reviews or when a default-branch merge sync is needed.",
             )
             rt.gh.issue_comment(
                 number=issue.number,
@@ -1952,22 +1970,19 @@ def _maybe_run_codex(
         )
         body_md = (out.issue_comment_markdown or "").strip()
         if not body_md:
-            trigger_block = "\n".join(f"- {r}" for r in trigger_reasons) if trigger_reasons else "- (none)"
-            branch = issue_state.branch or "(unknown)"
-            body_md = "\n".join(
-                [
-                    "run complete (no PR opened).",
-                    "",
-                    "context:",
-                    f"- branch: {branch}",
-                    "- pr: (none; branch matches default)",
-                    "",
-                    "why you are seeing this update:",
-                    trigger_block,
-                    "",
-                    "what happens next:",
-                    "- if you want additional work, reply with a concrete task + acceptance criteria",
-                ]
+            body_md = _format_status_comment(
+                headline="run complete (no PR opened).",
+                branch=issue_state.branch,
+                pr_line="- pr: (none; branch matches default)",
+                sections=[
+                    ("why you are seeing this update", [f"- {r}" for r in trigger_reasons]),
+                    (
+                        "what happens next",
+                        [
+                            "- if you want additional work, reply with a concrete task + acceptance criteria",
+                        ],
+                    ),
+                ],
             )
         rt.gh.issue_comment(number=issue.number, body=_wrap_comment(body_md, redactions=redactions))
         return
@@ -2002,25 +2017,27 @@ def _maybe_run_codex(
                 ]
                 if err_summary:
                     details.append(f"- stderr: `{err_summary}`")
-                body_parts = [
-                    "unable to open PR automatically after pushing branch.",
-                    "",
-                    "context:",
-                    f"- branch: {issue_state.branch or '(unknown)'}",
-                    "- pr: (none; failed to create)",
-                    "",
-                    "details:",
-                    *details,
-                    "",
-                    "what happens next:",
-                    "- fix the GitHub/PR issue (or open the PR manually) and reply `retrigger` (issue author only)",
+                sections: list[tuple[str, Sequence[str]]] = [
+                    ("details", details),
+                    (
+                        "what happens next",
+                        [
+                            "- fix the GitHub/PR issue (or open the PR manually) and reply `retrigger` (issue author only)",
+                        ],
+                    ),
                 ]
                 if (out.issue_comment_markdown or "").strip():
-                    body_parts.extend(["", "codex summary:", out.issue_comment_markdown.strip()])
+                    sections.append(("codex summary", [out.issue_comment_markdown.strip()]))
+                body_md = _format_status_comment(
+                    headline="unable to open PR automatically after pushing branch.",
+                    branch=issue_state.branch,
+                    pr_line="- pr: (none; failed to create)",
+                    sections=sections,
+                )
                 rt.gh.issue_comment(
                     number=issue.number,
                     body=_wrap_comment(
-                        "\n".join(body_parts),
+                        body_md,
                         mentions=filter_allowed_logins(
                             [issue.author, *rt.cfg.mentions],
                             allowed_logins=_cfg_allowed_logins(rt.cfg),
@@ -2080,28 +2097,26 @@ def _maybe_run_codex(
         rt.gh.issue_comment(number=issue.number, body=_wrap_comment(out.issue_comment_markdown, redactions=redactions))
     else:
         # Safety fallback: codex is instructed to always communicate via GitHub, but do not rely on it.
-        trigger_block = "\n".join(f"- {r}" for r in trigger_reasons) if trigger_reasons else "- (none)"
-        branch = issue_state.branch or "(unknown)"
         pr_line = f"- pr: #{issue_state.pr}" if issue_state.pr is not None else "- pr: (none)"
+        body_md = _format_status_comment(
+            headline="run complete.",
+            branch=issue_state.branch,
+            pr_line=pr_line,
+            sections=[
+                ("why you are seeing this update", [f"- {r}" for r in trigger_reasons]),
+                (
+                    "what happens next",
+                    [
+                        "- if a PR exists, review it and leave comments (issue author only)",
+                        "- if you want additional work, reply with a concrete task + acceptance criteria",
+                    ],
+                ),
+            ],
+        )
         rt.gh.issue_comment(
             number=issue.number,
             body=_wrap_comment(
-                "\n".join(
-                    [
-                        "run complete.",
-                        "",
-                        "context:",
-                        f"- branch: {branch}",
-                        pr_line,
-                        "",
-                        "why you are seeing this update:",
-                        trigger_block,
-                        "",
-                        "what happens next:",
-                        "- if a PR exists, review it and leave comments (issue author only)",
-                        "- if you want additional work, reply with a concrete task + acceptance criteria",
-                    ]
-                ),
+                body_md,
                 mentions=filter_allowed_logins(
                     [issue.author, *rt.cfg.mentions],
                     allowed_logins=_cfg_allowed_logins(rt.cfg),
@@ -2111,17 +2126,7 @@ def _maybe_run_codex(
         )
 
 
-def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
-    active_issues = tuple(sorted(state.issues.keys()))
-    _log("poll iteration start", repo=rt.repo.full_name, active_issues=active_issues)
-
-    # Stay current with the remote base.
-    rt.git.fetch(cwd=rt.managed_dir)
-    default_ref = f"origin/{rt.default_branch}"
-    default_branch_sha = rt.git.rev_parse(cwd=rt.managed_dir, rev=default_ref)
-    _log("fetched default branch", level="debug", default_ref=default_ref, default_sha=_short_sha(default_branch_sha))
-
-    # Discover opted-in issues and update ownership (claim/unclaim happens via labels + claim comments).
+def _discover_and_claim_issues(*, rt: _Runtime, state: RepoState) -> tuple[int, int]:
     opted_in = [
         i
         for i in rt.gh.list_open_issues(label=_LABEL_AUTOCODER)
@@ -2172,6 +2177,447 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
             newly_claimed=claimed,
             active_issues=tuple(sorted(state.issues.keys())),
         )
+    return adopted, claimed
+
+
+def _process_owned_issue(
+    *,
+    rt: _Runtime,
+    state: RepoState,
+    issue_number: int,
+    issue_state: IssueState,
+    default_ref: str,
+    default_branch_sha: str,
+) -> str:
+    issue_meta = rt.gh.view_issue(number=issue_number, include_comments=False)
+    _capture_trusted_issue_body(issue_state=issue_state, issue=issue_meta)
+
+    if not is_allowed_login(issue_meta.author, allowed_logins=_cfg_allowed_logins(rt.cfg)):
+        _log(
+            f"issue #{issue_meta.number} author {issue_meta.author!r} is not allowlisted; stopping work",
+            issue=issue_meta.number,
+        )
+        _remove_lock_labels(rt=rt, issue_number=issue_meta.number, labels=issue_meta.labels)
+        _cleanup_local(rt=rt, issue_number=issue_number, issue_state=issue_state)
+        state.issues.pop(issue_number, None)
+        return "cleaned_up"
+
+    if issue_meta.state != "OPEN":
+        _log("owned issue closed; cleaning up", issue=issue_meta.number)
+        pr = _find_or_adopt_pr(
+            rt=rt,
+            issue_state=issue_state,
+            issue_number=issue_meta.number,
+            issue_author=issue_meta.author,
+        )
+        if pr is not None and pr.state == "OPEN":
+            rt.gh.close_pr(
+                number=pr.number,
+                comment=_wrap_comment(
+                    "closing PR because the issue was closed by a human.",
+                    redactions=_comment_redactions(rt=rt),
+                ),
+            )
+
+        _remove_lock_labels(rt=rt, issue_number=issue_meta.number, labels=issue_meta.labels)
+        _cleanup_remote_branch(rt=rt, branch=issue_state.branch)
+        _cleanup_local(rt=rt, issue_number=issue_number, issue_state=issue_state)
+        state.issues.pop(issue_number, None)
+        return "cleaned_up"
+
+    if _LABEL_AUTOCODER not in issue_meta.labels:
+        _log("owned issue no longer has autocoder label; stopping work", issue=issue_meta.number)
+        _remove_lock_labels(rt=rt, issue_number=issue_meta.number, labels=issue_meta.labels)
+        _cleanup_local(rt=rt, issue_number=issue_number, issue_state=issue_state)
+        state.issues.pop(issue_number, None)
+        return "cleaned_up"
+
+    fetched_issue_full: IssueDetail | None = None
+    if _LABEL_CLAIMED not in issue_meta.labels:
+        # Re-add `autocoder:claimed` only after confirming this instance still owns the latest claim.
+        claim_check = rt.gh.view_issue(number=issue_meta.number, include_comments=True)
+        fetched_issue_full = claim_check
+        latest_claim = _latest_valid_claim(rt=rt, issue=claim_check)
+        my_id = (getattr(rt, "instance_id", "") or "").strip().lower()
+        if latest_claim is not None and latest_claim[0] != my_id:
+            _log(
+                "owned issue claimed by another instance; stopping local work",
+                level="warn",
+                issue=issue_meta.number,
+            )
+            _cleanup_local(rt=rt, issue_number=issue_number, issue_state=issue_state)
+            state.issues.pop(issue_number, None)
+            return "cleaned_up"
+        if latest_claim is not None and latest_claim[0] == my_id:
+            _log("owned issue missing claimed label; re-adding", level="warn", issue=issue_meta.number)
+            try:
+                rt.gh.issue_add_labels(number=issue_meta.number, labels=[_LABEL_CLAIMED])
+            except CommandError:
+                pass
+
+    pr_meta = _find_or_adopt_pr(
+        rt=rt,
+        issue_state=issue_state,
+        issue_number=issue_meta.number,
+        issue_author=issue_meta.author,
+    )
+    if pr_meta is None and (issue_state.last_notice or "").startswith(("multiple:", "authors:")):
+        _log(
+            "waiting for human clarification on PR ambiguity",
+            issue=issue_meta.number,
+            notice=issue_state.last_notice,
+        )
+        return "idle"
+    if pr_meta is not None and pr_meta.merged_at:
+        _log("PR merged for issue; cleaning up", issue=issue_meta.number, pr=pr_meta.number)
+        if issue_meta.state == "OPEN":
+            try:
+                rt.gh.close_issue(
+                    number=issue_meta.number,
+                    comment=_wrap_comment(
+                        f"PR #{pr_meta.number} merged; closing issue.",
+                        redactions=_comment_redactions(rt=rt),
+                    ),
+                )
+            except CommandError:
+                # Best-effort; if closing fails, at least leave a comment.
+                rt.gh.issue_comment(
+                    number=issue_meta.number,
+                    body=_wrap_comment(
+                        f"PR #{pr_meta.number} appears merged, but I was unable to close the issue automatically.",
+                        redactions=_comment_redactions(rt=rt),
+                    ),
+                )
+        _remove_lock_labels(rt=rt, issue_number=issue_meta.number, labels=issue_meta.labels)
+        _cleanup_remote_branch(rt=rt, branch=issue_state.branch)
+        _cleanup_local(rt=rt, issue_number=issue_number, issue_state=issue_state)
+        state.issues.pop(issue_number, None)
+        return "cleaned_up"
+
+    if pr_meta is not None and pr_meta.state != "OPEN":
+        _notice_once(rt=rt, issue_state=issue_state, issue_number=issue_meta.number,
+                     key=f"closed-pr:{pr_meta.number}",
+                     body=f"PR #{pr_meta.number} is `{pr_meta.state}` (not merged). Please reopen it or remove the `autocoder` label.")
+        issue_after = rt.gh.view_issue(number=issue_meta.number, include_comments=False)
+        issue_state.last_seen_issue_updated_at = issue_after.updated_at
+        issue_state.last_seen_pr_updated_at = pr_meta.updated_at
+        issue_state.last_seen_default_branch_sha = default_branch_sha
+        return "idle"
+    pr_updated_at = pr_meta.updated_at if pr_meta is not None else None
+
+    meta_changed = _should_invoke_codex(
+        issue_state=issue_state,
+        issue_updated_at=issue_meta.updated_at,
+        pr_updated_at=pr_updated_at,
+    )
+    default_branch_advanced = issue_state.last_seen_default_branch_sha != default_branch_sha
+    local_changes = _local_recovery_needed(rt=rt, issue_number=issue_meta.number)
+    if not local_changes:
+        issue_state.local_changes_after_run = False
+    local_recovery_needed = local_changes and not issue_state.local_changes_after_run
+
+    # Only trigger default-branch sync when we can resolve a real branch ref for ancestry checks.
+    descendant_ref = None
+    if issue_state.branch:
+        if rt.git.branch_exists(cwd=rt.managed_dir, branch=issue_state.branch):
+            descendant_ref = f"refs/heads/{issue_state.branch}"
+        elif rt.git.remote_branch_exists(cwd=rt.managed_dir, remote="origin", branch=issue_state.branch):
+            descendant_ref = f"origin/{issue_state.branch}"
+
+    default_sync_needed = bool(descendant_ref) and default_branch_advanced and not rt.git.is_ancestor(
+        cwd=rt.managed_dir,
+        ancestor=default_ref,
+        descendant=descendant_ref or "",
+    )
+
+    trigger_reasons: list[str] = []
+    if issue_state.last_seen_issue_updated_at != issue_meta.updated_at:
+        trigger_reasons.append("issue_updated")
+    if pr_updated_at is not None and issue_state.last_seen_pr_updated_at != pr_updated_at:
+        trigger_reasons.append("pr_updated")
+    if default_sync_needed:
+        trigger_reasons.append("default_branch_advanced")
+    if local_recovery_needed:
+        trigger_reasons.append("local_recovery_needed")
+
+    if not trigger_reasons:
+        # Baseline issue-author digests for older state files (no codex run required).
+        if issue_state.last_seen_allowed_issue_digest is None or (
+            pr_meta is not None and issue_state.last_seen_allowed_pr_digest is None
+        ):
+            issue_full0 = rt.gh.view_issue(number=issue_meta.number, include_comments=True)
+            issue_state.last_seen_allowed_issue_digest = _trusted_issue_activity_digest(
+                issue=issue_full0,
+                allowed_logins=_cfg_allowed_logins(rt.cfg),
+                trusted_issue_body=issue_state.trusted_issue_body,
+            )
+            if pr_meta is not None:
+                pr_full0 = rt.gh.view_pr(number=pr_meta.number, include_comments=True)
+                issue_state.last_seen_allowed_pr_digest = _trusted_pr_activity_digest(
+                    issue_author=issue_full0.author,
+                    pr=pr_full0,
+                    allowed_logins=_cfg_allowed_logins(rt.cfg),
+                )
+        issue_state.last_seen_default_branch_sha = default_branch_sha
+        return "idle"
+
+    issue_full = fetched_issue_full if fetched_issue_full is not None else issue_meta
+    issue_digest_cur = issue_state.last_seen_allowed_issue_digest
+    pr_digest_cur = issue_state.last_seen_allowed_pr_digest
+    prefetched_pr_full: PullRequestDetail | None = None
+
+    allowed_changed = default_sync_needed or local_recovery_needed
+    issue_author_input_changed = False
+    if meta_changed:
+        if fetched_issue_full is None:
+            fetched_issue_full = rt.gh.view_issue(number=issue_meta.number, include_comments=True)
+        issue_full = fetched_issue_full
+        issue_digest_cur = _trusted_issue_activity_digest(
+            issue=issue_full,
+            allowed_logins=_cfg_allowed_logins(rt.cfg),
+            trusted_issue_body=issue_state.trusted_issue_body,
+        )
+
+        if pr_meta is not None:
+            need_pr_digest = (
+                issue_state.last_seen_allowed_pr_digest is None
+                or issue_state.last_seen_pr_updated_at != pr_updated_at
+            )
+            if need_pr_digest:
+                prefetched_pr_full = rt.gh.view_pr(number=pr_meta.number, include_comments=True)
+                pr_digest_cur = _trusted_pr_activity_digest(
+                    issue_author=issue_full.author,
+                    pr=prefetched_pr_full,
+                    allowed_logins=_cfg_allowed_logins(rt.cfg),
+                )
+
+        issue_digest_changed = issue_state.last_seen_allowed_issue_digest != issue_digest_cur
+        if issue_digest_changed:
+            allowed_changed = True
+            issue_author_input_changed = True
+        if (
+            pr_meta is not None
+            and pr_digest_cur is not None
+            and issue_state.last_seen_allowed_pr_digest != pr_digest_cur
+        ):
+            allowed_changed = True
+            issue_author_input_changed = True
+
+    if issue_state.run_failed and not issue_author_input_changed:
+        issue_state.last_seen_issue_updated_at = issue_meta.updated_at
+        if pr_updated_at is not None:
+            issue_state.last_seen_pr_updated_at = pr_updated_at
+        issue_state.last_seen_default_branch_sha = default_branch_sha
+        return "idle"
+    if not allowed_changed:
+        # Something changed on GitHub, but not in issue-author instructions.
+        _log(
+            "skipping codex: no issue-author changes",
+            issue=issue_meta.number,
+            pr=pr_meta.number if pr_meta is not None else None,
+            triggers=list(trigger_reasons),
+        )
+        issue_state.last_seen_issue_updated_at = issue_meta.updated_at
+        if pr_updated_at is not None:
+            issue_state.last_seen_pr_updated_at = pr_updated_at
+        issue_state.last_seen_default_branch_sha = default_branch_sha
+        return "skipped"
+
+    if (
+        issue_state.last_seen_issue_updated_at is not None
+        and issue_author_input_changed
+        and any(r in {"issue_updated", "pr_updated"} for r in trigger_reasons)
+    ):
+        _post_acknowledgement(
+            rt=rt,
+            issue_number=issue_full.number,
+            branch=issue_state.branch,
+            pr_number=pr_meta.number if pr_meta is not None else None,
+            trigger_reasons=tuple(trigger_reasons),
+        )
+
+    if fetched_issue_full is None:
+        fetched_issue_full = rt.gh.view_issue(number=issue_number, include_comments=True)
+        issue_full = fetched_issue_full
+    claim_context = fetched_issue_full
+    latest_claim = _latest_valid_claim(rt=rt, issue=claim_context)
+    my_id = (getattr(rt, "instance_id", "") or "").strip().lower()
+    if latest_claim is not None and latest_claim[0] != my_id:
+        _cleanup_local(rt=rt, issue_number=issue_number, issue_state=issue_state)
+        state.issues.pop(issue_number, None)
+        return "idle"
+    worktree_dir = _ensure_worktree(rt=rt, issue_state=issue_state, issue=issue_full)
+    _log(
+        "triggering codex",
+        issue=issue_full.number,
+        pr=pr_meta.number if pr_meta is not None else None,
+        branch=issue_state.branch,
+        triggers=list(trigger_reasons),
+        worktree_dir=worktree_dir,
+    )
+    # Persist consumed input before reporting or refresh, which can also fail.
+    # An interrupt (Ctrl-C or SIGTERM) restores it, so a restart handles the same input.
+    state_before_run = (
+        issue_state.last_seen_issue_updated_at,
+        issue_state.last_seen_allowed_issue_digest,
+        issue_state.last_seen_pr_updated_at,
+        issue_state.last_seen_allowed_pr_digest,
+        issue_state.run_failed,
+    )
+    issue_state.last_seen_issue_updated_at = issue_full.updated_at
+    issue_state.last_seen_allowed_issue_digest = issue_digest_cur
+    issue_state.last_seen_pr_updated_at = pr_updated_at
+    issue_state.last_seen_allowed_pr_digest = pr_digest_cur
+    try:
+        issue_state.run_failed = False
+        # Each new run reports its own failure; only polls without new input stay quiet.
+        if issue_state.last_notice == "run-failed":
+            issue_state.last_notice = None
+        current_branch = rt.git.current_branch(cwd=worktree_dir)
+        if not issue_state.branch or current_branch != issue_state.branch:
+            raise RuntimeError(
+                "worktree is on an unexpected branch "
+                f"({current_branch!r} != {issue_state.branch!r}); "
+                "restore the issue branch and reply retrigger"
+            )
+        remote_sync_clean = _sync_remote_issue_branch(
+            rt=rt,
+            issue_number=issue_full.number,
+            worktree_dir=worktree_dir,
+            branch=issue_state.branch,
+        )
+        if remote_sync_clean:
+            _merge_default_branch(
+                rt=rt,
+                issue_number=issue_full.number,
+                worktree_dir=worktree_dir,
+                default_ref=default_ref,
+                expected_branch=issue_state.branch,
+            )
+        _maybe_run_codex(
+            rt=rt,
+            issue_state=issue_state,
+            issue=issue_full,
+            pr=pr_meta,
+            worktree_dir=worktree_dir,
+            trigger_reasons=tuple(trigger_reasons),
+            state=state,
+            prefetched_pr=prefetched_pr_full,
+            issue_has_comments=fetched_issue_full is not None,
+        )
+        # Keep a default-sync key so each default-branch SHA gets at most one sync notice.
+        if not issue_state.run_failed and not (issue_state.last_notice or "").startswith("default-sync:"):
+            issue_state.last_notice = None
+    except KeyboardInterrupt:
+        (
+            issue_state.last_seen_issue_updated_at,
+            issue_state.last_seen_allowed_issue_digest,
+            issue_state.last_seen_pr_updated_at,
+            issue_state.last_seen_allowed_pr_digest,
+            issue_state.run_failed,
+        ) = state_before_run
+        raise
+    except Exception as exc:
+        issue_state.run_failed = True
+        _log_exception("post-Codex action failed", exc, issue=issue_full.number)
+        try:
+            _notice_once(rt=rt, issue_state=issue_state, issue_number=issue_full.number,
+                         key="run-failed", body=f"run failed: {type(exc).__name__}: {(str(exc).splitlines() or ['unknown error'])[0][:300]}. Reply `retrigger` to retry.")
+        except Exception:
+            pass
+        try:
+            rt.gh.issue_add_labels(number=issue_full.number, labels=[_LABEL_NEEDS_INFO])
+        except Exception:
+            pass
+    # Changes left by a completed run wait for new issue-author input.
+    issue_state.local_changes_after_run = _local_recovery_needed(rt=rt, issue_number=issue_full.number)
+    # One merge-sync attempt per default-branch SHA; record before post-run GitHub reads so a
+    # transient view_issue failure cannot trigger a duplicate default-branch sync on the next poll.
+    issue_state.last_seen_default_branch_sha = default_branch_sha
+
+    # Refresh cursors after any actions. If trusted issue-author input changed while codex
+    # was running, keep cursors behind so the next poll schedules a follow-up run.
+    issue_after = rt.gh.view_issue(number=issue_full.number, include_comments=True)
+    issue_after_digest = _trusted_issue_activity_digest(
+        issue=issue_after,
+        allowed_logins=_cfg_allowed_logins(rt.cfg),
+        trusted_issue_body=issue_state.trusted_issue_body,
+    )
+    issue_changed_during_codex = bool(issue_digest_cur is not None and issue_after_digest != issue_digest_cur)
+    if issue_changed_during_codex:
+        _log(
+            "issue-author updates arrived during codex run; scheduling follow-up",
+            issue=issue_full.number,
+            pr=issue_state.pr,
+            branch=issue_state.branch,
+        )
+    else:
+        issue_state.last_seen_issue_updated_at = issue_after.updated_at
+        issue_state.last_seen_allowed_issue_digest = (
+            issue_digest_cur if issue_digest_cur is not None else issue_after_digest
+        )
+    # An unpushed branch publishes the merge with its first push, so it needs no notice.
+    if (
+        issue_state.branch
+        and not issue_state.run_failed
+        and rt.git.remote_branch_exists(cwd=rt.managed_dir, remote="origin", branch=issue_state.branch)
+        and not rt.git.is_ancestor(cwd=rt.managed_dir, ancestor=default_ref, descendant=f"origin/{issue_state.branch}")
+    ):
+        _log("default branch sync still needed after codex", level="warn", issue=issue_full.number,
+             branch=issue_state.branch, default_sha=_short_sha(default_branch_sha))
+        _notice_once(rt=rt, issue_state=issue_state, issue_number=issue_full.number,
+                     key=f"default-sync:{default_branch_sha}",
+                     body=f"`{default_ref}` is not merged into the remote `{issue_state.branch}` yet. "
+                          "Reply `retrigger` so Codex can finish the merge and autocoder can push it.")
+
+    if issue_state.pr is not None:
+        pr_full_after = rt.gh.view_pr(number=issue_state.pr, include_comments=True)
+        pr_after_digest = _trusted_pr_activity_digest(
+            issue_author=issue_full.author,
+            pr=pr_full_after,
+            allowed_logins=_cfg_allowed_logins(rt.cfg),
+        )
+        baseline_pr_digest = (
+            pr_digest_cur
+            if pr_digest_cur is not None
+            else pr_allowed_human_activity_digest(
+                allowed_logins=_cfg_allowed_logins(rt.cfg),
+                comments=(),
+                reviews=(),
+                review_comments=(),
+                issue_author=issue_full.author,
+            )
+        )
+        pr_changed_during_codex = pr_after_digest != baseline_pr_digest
+        if pr_changed_during_codex:
+            issue_state.last_seen_allowed_pr_digest = baseline_pr_digest
+            _log(
+                "issue-author PR updates arrived during codex run; scheduling follow-up",
+                issue=issue_full.number,
+                pr=issue_state.pr,
+                branch=issue_state.branch,
+            )
+        else:
+            issue_state.last_seen_pr_updated_at = pr_full_after.updated_at
+            issue_state.last_seen_allowed_pr_digest = baseline_pr_digest
+    else:
+        issue_state.last_seen_pr_updated_at = None
+        issue_state.last_seen_allowed_pr_digest = None
+    return "ran"
+
+
+def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
+    active_issues = tuple(sorted(state.issues.keys()))
+    _log("poll iteration start", repo=rt.repo.full_name, active_issues=active_issues)
+
+    # Stay current with the remote base.
+    rt.git.fetch(cwd=rt.managed_dir)
+    default_ref = f"origin/{rt.default_branch}"
+    default_branch_sha = rt.git.rev_parse(cwd=rt.managed_dir, rev=default_ref)
+    _log("fetched default branch", level="debug", default_ref=default_ref, default_sha=_short_sha(default_branch_sha))
+
+    # Discover opted-in issues and update ownership (claim/unclaim happens via labels + claim comments).
+    _discover_and_claim_issues(rt=rt, state=state)
 
     if not state.issues:
         # There may be opted-in issues, but they are claimed by other instances.
@@ -2188,465 +2634,20 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
             continue
 
         try:
-            issue_meta = rt.gh.view_issue(number=issue_number, include_comments=False)
-            _capture_trusted_issue_body(issue_state=issue_state, issue=issue_meta)
-
-            if not is_allowed_login(issue_meta.author, allowed_logins=_cfg_allowed_logins(rt.cfg)):
-                _log(
-                    f"issue #{issue_meta.number} author {issue_meta.author!r} is not allowlisted; stopping work",
-                    issue=issue_meta.number,
-                )
-                to_remove0: list[str] = []
-                if _LABEL_CLAIMED in issue_meta.labels:
-                    to_remove0.append(_LABEL_CLAIMED)
-                if _LABEL_NEEDS_INFO in issue_meta.labels:
-                    to_remove0.append(_LABEL_NEEDS_INFO)
-                if to_remove0:
-                    try:
-                        rt.gh.issue_remove_labels(number=issue_meta.number, labels=to_remove0)
-                    except CommandError:
-                        pass
-                _cleanup_local(rt=rt, issue_number=issue_number, issue_state=issue_state)
-                state.issues.pop(issue_number, None)
-                cleaned_up += 1
-                continue
-
-            if issue_meta.state != "OPEN":
-                _log("owned issue closed; cleaning up", issue=issue_meta.number)
-                pr = _find_or_adopt_pr(
-                    rt=rt,
-                    issue_state=issue_state,
-                    issue_number=issue_meta.number,
-                    issue_author=issue_meta.author,
-                )
-                if pr is not None and pr.state == "OPEN":
-                    rt.gh.close_pr(
-                        number=pr.number,
-                        comment=_wrap_comment(
-                            "closing PR because the issue was closed by a human.",
-                            redactions=[str(Path.home())],
-                        ),
-                    )
-
-                to_remove: list[str] = []
-                if _LABEL_CLAIMED in issue_meta.labels:
-                    to_remove.append(_LABEL_CLAIMED)
-                if _LABEL_NEEDS_INFO in issue_meta.labels:
-                    to_remove.append(_LABEL_NEEDS_INFO)
-                if to_remove:
-                    try:
-                        rt.gh.issue_remove_labels(number=issue_meta.number, labels=to_remove)
-                    except CommandError:
-                        pass
-
-                _cleanup_remote_branch(rt=rt, branch=issue_state.branch)
-                _cleanup_local(rt=rt, issue_number=issue_number, issue_state=issue_state)
-                state.issues.pop(issue_number, None)
-                cleaned_up += 1
-                continue
-
-            if _LABEL_AUTOCODER not in issue_meta.labels:
-                _log("owned issue no longer has autocoder label; stopping work", issue=issue_meta.number)
-                to_remove3: list[str] = []
-                if _LABEL_CLAIMED in issue_meta.labels:
-                    to_remove3.append(_LABEL_CLAIMED)
-                if _LABEL_NEEDS_INFO in issue_meta.labels:
-                    to_remove3.append(_LABEL_NEEDS_INFO)
-                if to_remove3:
-                    try:
-                        rt.gh.issue_remove_labels(number=issue_meta.number, labels=to_remove3)
-                    except CommandError:
-                        pass
-                _cleanup_local(rt=rt, issue_number=issue_number, issue_state=issue_state)
-                state.issues.pop(issue_number, None)
-                cleaned_up += 1
-                continue
-
-            fetched_issue_full: IssueDetail | None = None
-            if _LABEL_CLAIMED not in issue_meta.labels:
-                # Re-add `autocoder:claimed` only after confirming this instance still owns the latest claim.
-                claim_check = rt.gh.view_issue(number=issue_meta.number, include_comments=True)
-                fetched_issue_full = claim_check
-                latest_claim = _latest_valid_claim(rt=rt, issue=claim_check)
-                my_id = (getattr(rt, "instance_id", "") or "").strip().lower()
-                if latest_claim is not None and latest_claim[0] != my_id:
-                    _log(
-                        "owned issue claimed by another instance; stopping local work",
-                        level="warn",
-                        issue=issue_meta.number,
-                    )
-                    _cleanup_local(rt=rt, issue_number=issue_number, issue_state=issue_state)
-                    state.issues.pop(issue_number, None)
-                    cleaned_up += 1
-                    continue
-                if latest_claim is not None and latest_claim[0] == my_id:
-                    _log("owned issue missing claimed label; re-adding", level="warn", issue=issue_meta.number)
-                    try:
-                        rt.gh.issue_add_labels(number=issue_meta.number, labels=[_LABEL_CLAIMED])
-                    except CommandError:
-                        pass
-
-            pr_meta = _find_or_adopt_pr(
+            outcome = _process_owned_issue(
                 rt=rt,
+                state=state,
+                issue_number=issue_number,
                 issue_state=issue_state,
-                issue_number=issue_meta.number,
-                issue_author=issue_meta.author,
+                default_ref=default_ref,
+                default_branch_sha=default_branch_sha,
             )
-            if pr_meta is None and (issue_state.last_notice or "").startswith(("multiple:", "authors:")):
-                _log(
-                    "waiting for human clarification on PR ambiguity",
-                    issue=issue_meta.number,
-                    notice=issue_state.last_notice,
-                )
-                continue
-            if pr_meta is not None and pr_meta.merged_at:
-                _log("PR merged for issue; cleaning up", issue=issue_meta.number, pr=pr_meta.number)
-                if issue_meta.state == "OPEN":
-                    try:
-                        rt.gh.close_issue(
-                            number=issue_meta.number,
-                            comment=_wrap_comment(
-                                f"PR #{pr_meta.number} merged; closing issue.",
-                                redactions=[str(Path.home())],
-                            ),
-                        )
-                    except CommandError:
-                        # Best-effort; if closing fails, at least leave a comment.
-                        rt.gh.issue_comment(
-                            number=issue_meta.number,
-                            body=_wrap_comment(
-                                f"PR #{pr_meta.number} appears merged, but I was unable to close the issue automatically.",
-                                redactions=[str(Path.home())],
-                            ),
-                        )
-                to_remove2: list[str] = []
-                if _LABEL_CLAIMED in issue_meta.labels:
-                    to_remove2.append(_LABEL_CLAIMED)
-                if _LABEL_NEEDS_INFO in issue_meta.labels:
-                    to_remove2.append(_LABEL_NEEDS_INFO)
-                if to_remove2:
-                    try:
-                        rt.gh.issue_remove_labels(number=issue_meta.number, labels=to_remove2)
-                    except CommandError:
-                        pass
-
-                _cleanup_remote_branch(rt=rt, branch=issue_state.branch)
-                _cleanup_local(rt=rt, issue_number=issue_number, issue_state=issue_state)
-                state.issues.pop(issue_number, None)
-                cleaned_up += 1
-                continue
-
-            if pr_meta is not None and pr_meta.state != "OPEN":
-                _notice_once(rt=rt, issue_state=issue_state, issue_number=issue_meta.number,
-                             key=f"closed-pr:{pr_meta.number}",
-                             body=f"PR #{pr_meta.number} is `{pr_meta.state}` (not merged). Please reopen it or remove the `autocoder` label.")
-                issue_after = rt.gh.view_issue(number=issue_meta.number, include_comments=False)
-                issue_state.last_seen_issue_updated_at = issue_after.updated_at
-                issue_state.last_seen_pr_updated_at = pr_meta.updated_at
-                issue_state.last_seen_default_branch_sha = default_branch_sha
-                continue
-            pr_updated_at = pr_meta.updated_at if pr_meta is not None else None
-
-            meta_changed = _should_invoke_codex(
-                issue_state=issue_state,
-                issue_updated_at=issue_meta.updated_at,
-                pr_updated_at=pr_updated_at,
-            )
-            default_branch_advanced = issue_state.last_seen_default_branch_sha != default_branch_sha
-            local_changes = _local_recovery_needed(rt=rt, issue_number=issue_meta.number)
-            if not local_changes:
-                issue_state.local_changes_after_run = False
-            local_recovery_needed = local_changes and not issue_state.local_changes_after_run
-
-            # Only trigger default-branch sync when we can resolve a real branch ref for ancestry checks.
-            descendant_ref = None
-            if issue_state.branch:
-                if rt.git.branch_exists(cwd=rt.managed_dir, branch=issue_state.branch):
-                    descendant_ref = f"refs/heads/{issue_state.branch}"
-                elif rt.git.remote_branch_exists(cwd=rt.managed_dir, remote="origin", branch=issue_state.branch):
-                    descendant_ref = f"origin/{issue_state.branch}"
-
-            default_sync_needed = bool(descendant_ref) and default_branch_advanced and not rt.git.is_ancestor(
-                cwd=rt.managed_dir,
-                ancestor=default_ref,
-                descendant=descendant_ref or "",
-            )
-
-            trigger_reasons: list[str] = []
-            if issue_state.last_seen_issue_updated_at != issue_meta.updated_at:
-                trigger_reasons.append("issue_updated")
-            if pr_updated_at is not None and issue_state.last_seen_pr_updated_at != pr_updated_at:
-                trigger_reasons.append("pr_updated")
-            if default_sync_needed:
-                trigger_reasons.append("default_branch_advanced")
-            if local_recovery_needed:
-                trigger_reasons.append("local_recovery_needed")
-
-            if not trigger_reasons:
-                # Baseline issue-author digests for older state files (no codex run required).
-                if issue_state.last_seen_allowed_issue_digest is None or (
-                    pr_meta is not None and issue_state.last_seen_allowed_pr_digest is None
-                ):
-                    issue_full0 = rt.gh.view_issue(number=issue_meta.number, include_comments=True)
-                    issue_state.last_seen_allowed_issue_digest = _trusted_issue_activity_digest(
-                        issue=issue_full0,
-                        allowed_logins=_cfg_allowed_logins(rt.cfg),
-                        trusted_issue_body=issue_state.trusted_issue_body,
-                    )
-                    if pr_meta is not None:
-                        pr_full0 = rt.gh.view_pr(number=pr_meta.number, include_comments=True)
-                        issue_state.last_seen_allowed_pr_digest = _trusted_pr_activity_digest(
-                            issue_author=issue_full0.author,
-                            pr=pr_full0,
-                            allowed_logins=_cfg_allowed_logins(rt.cfg),
-                        )
-                issue_state.last_seen_default_branch_sha = default_branch_sha
-                continue
-
-            issue_full = fetched_issue_full if fetched_issue_full is not None else issue_meta
-            issue_digest_cur = issue_state.last_seen_allowed_issue_digest
-            pr_digest_cur = issue_state.last_seen_allowed_pr_digest
-            prefetched_pr_full: PullRequestDetail | None = None
-
-            allowed_changed = default_sync_needed or local_recovery_needed
-            issue_author_input_changed = False
-            if meta_changed:
-                if fetched_issue_full is None:
-                    fetched_issue_full = rt.gh.view_issue(number=issue_meta.number, include_comments=True)
-                issue_full = fetched_issue_full
-                issue_digest_cur = _trusted_issue_activity_digest(
-                    issue=issue_full,
-                    allowed_logins=_cfg_allowed_logins(rt.cfg),
-                    trusted_issue_body=issue_state.trusted_issue_body,
-                )
-
-                if pr_meta is not None:
-                    need_pr_digest = (
-                        issue_state.last_seen_allowed_pr_digest is None
-                        or issue_state.last_seen_pr_updated_at != pr_updated_at
-                    )
-                    if need_pr_digest:
-                        prefetched_pr_full = rt.gh.view_pr(number=pr_meta.number, include_comments=True)
-                        pr_digest_cur = _trusted_pr_activity_digest(
-                            issue_author=issue_full.author,
-                            pr=prefetched_pr_full,
-                            allowed_logins=_cfg_allowed_logins(rt.cfg),
-                        )
-
-                issue_digest_changed = issue_state.last_seen_allowed_issue_digest != issue_digest_cur
-                if issue_digest_changed:
-                    allowed_changed = True
-                    issue_author_input_changed = True
-                if (
-                    pr_meta is not None
-                    and pr_digest_cur is not None
-                    and issue_state.last_seen_allowed_pr_digest != pr_digest_cur
-                ):
-                    allowed_changed = True
-                    issue_author_input_changed = True
-
-            if issue_state.run_failed and not issue_author_input_changed:
-                issue_state.last_seen_issue_updated_at = issue_meta.updated_at
-                if pr_updated_at is not None:
-                    issue_state.last_seen_pr_updated_at = pr_updated_at
-                issue_state.last_seen_default_branch_sha = default_branch_sha
-                continue
-            if not allowed_changed:
-                # Something changed on GitHub, but not in issue-author instructions.
-                _log(
-                    "skipping codex: no issue-author changes",
-                    issue=issue_meta.number,
-                    pr=pr_meta.number if pr_meta is not None else None,
-                    triggers=list(trigger_reasons),
-                )
-                issue_state.last_seen_issue_updated_at = issue_meta.updated_at
-                if pr_updated_at is not None:
-                    issue_state.last_seen_pr_updated_at = pr_updated_at
-                issue_state.last_seen_default_branch_sha = default_branch_sha
+            if outcome == "ran":
+                ran_codex += 1
+            elif outcome == "skipped":
                 skipped_codex += 1
-                continue
-
-            if (
-                issue_state.last_seen_issue_updated_at is not None
-                and issue_author_input_changed
-                and any(r in {"issue_updated", "pr_updated"} for r in trigger_reasons)
-            ):
-                _post_acknowledgement(
-                    rt=rt,
-                    issue_number=issue_full.number,
-                    branch=issue_state.branch,
-                    pr_number=pr_meta.number if pr_meta is not None else None,
-                    trigger_reasons=tuple(trigger_reasons),
-                )
-
-            if fetched_issue_full is None:
-                fetched_issue_full = rt.gh.view_issue(number=issue_number, include_comments=True)
-                issue_full = fetched_issue_full
-            claim_context = fetched_issue_full
-            latest_claim = _latest_valid_claim(rt=rt, issue=claim_context)
-            my_id = (getattr(rt, "instance_id", "") or "").strip().lower()
-            if latest_claim is not None and latest_claim[0] != my_id:
-                _cleanup_local(rt=rt, issue_number=issue_number, issue_state=issue_state)
-                state.issues.pop(issue_number, None)
-                continue
-            worktree_dir = _ensure_worktree(rt=rt, issue_state=issue_state, issue=issue_full)
-            _log(
-                "triggering codex",
-                issue=issue_full.number,
-                pr=pr_meta.number if pr_meta is not None else None,
-                branch=issue_state.branch,
-                triggers=list(trigger_reasons),
-                worktree_dir=worktree_dir,
-            )
-            # Persist consumed input before reporting or refresh, which can also fail.
-            # An interrupt (Ctrl-C or SIGTERM) restores it, so a restart handles the same input.
-            state_before_run = (
-                issue_state.last_seen_issue_updated_at,
-                issue_state.last_seen_allowed_issue_digest,
-                issue_state.last_seen_pr_updated_at,
-                issue_state.last_seen_allowed_pr_digest,
-                issue_state.run_failed,
-            )
-            issue_state.last_seen_issue_updated_at = issue_full.updated_at
-            issue_state.last_seen_allowed_issue_digest = issue_digest_cur
-            issue_state.last_seen_pr_updated_at = pr_updated_at
-            issue_state.last_seen_allowed_pr_digest = pr_digest_cur
-            try:
-                issue_state.run_failed = False
-                # Each new run reports its own failure; only polls without new input stay quiet.
-                if issue_state.last_notice == "run-failed":
-                    issue_state.last_notice = None
-                current_branch = rt.git.current_branch(cwd=worktree_dir)
-                if not issue_state.branch or current_branch != issue_state.branch:
-                    raise RuntimeError(
-                        "worktree is on an unexpected branch "
-                        f"({current_branch!r} != {issue_state.branch!r}); "
-                        "restore the issue branch and reply retrigger"
-                    )
-                remote_sync_clean = _sync_remote_issue_branch(
-                    rt=rt,
-                    issue_number=issue_full.number,
-                    worktree_dir=worktree_dir,
-                    branch=issue_state.branch,
-                )
-                if remote_sync_clean:
-                    _merge_default_branch(
-                        rt=rt,
-                        issue_number=issue_full.number,
-                        worktree_dir=worktree_dir,
-                        default_ref=default_ref,
-                        expected_branch=issue_state.branch,
-                    )
-                _maybe_run_codex(
-                    rt=rt,
-                    issue_state=issue_state,
-                    issue=issue_full,
-                    pr=pr_meta,
-                    worktree_dir=worktree_dir,
-                    trigger_reasons=tuple(trigger_reasons),
-                    state=state,
-                    prefetched_pr=prefetched_pr_full,
-                    issue_has_comments=fetched_issue_full is not None,
-                )
-                # Keep a default-sync key so each default-branch SHA gets at most one sync notice.
-                if not issue_state.run_failed and not (issue_state.last_notice or "").startswith("default-sync:"):
-                    issue_state.last_notice = None
-            except KeyboardInterrupt:
-                (
-                    issue_state.last_seen_issue_updated_at,
-                    issue_state.last_seen_allowed_issue_digest,
-                    issue_state.last_seen_pr_updated_at,
-                    issue_state.last_seen_allowed_pr_digest,
-                    issue_state.run_failed,
-                ) = state_before_run
-                raise
-            except Exception as exc:
-                issue_state.run_failed = True
-                _log_exception("post-Codex action failed", exc, issue=issue_full.number)
-                try:
-                    _notice_once(rt=rt, issue_state=issue_state, issue_number=issue_full.number,
-                                 key="run-failed", body=f"run failed: {type(exc).__name__}: {(str(exc).splitlines() or ['unknown error'])[0][:300]}. Reply `retrigger` to retry.")
-                except Exception:
-                    pass
-                try:
-                    rt.gh.issue_add_labels(number=issue_full.number, labels=[_LABEL_NEEDS_INFO])
-                except Exception:
-                    pass
-            ran_codex += 1
-            # Changes left by a completed run wait for new issue-author input.
-            issue_state.local_changes_after_run = _local_recovery_needed(rt=rt, issue_number=issue_full.number)
-            # One merge-sync attempt per default-branch SHA; record before post-run GitHub reads so a
-            # transient view_issue failure cannot trigger a duplicate default-branch sync on the next poll.
-            issue_state.last_seen_default_branch_sha = default_branch_sha
-
-            # Refresh cursors after any actions. If trusted issue-author input changed while codex
-            # was running, keep cursors behind so the next poll schedules a follow-up run.
-            issue_after = rt.gh.view_issue(number=issue_full.number, include_comments=True)
-            issue_after_digest = _trusted_issue_activity_digest(
-                issue=issue_after,
-                allowed_logins=_cfg_allowed_logins(rt.cfg),
-                trusted_issue_body=issue_state.trusted_issue_body,
-            )
-            issue_changed_during_codex = bool(issue_digest_cur is not None and issue_after_digest != issue_digest_cur)
-            if issue_changed_during_codex:
-                _log(
-                    "issue-author updates arrived during codex run; scheduling follow-up",
-                    issue=issue_full.number,
-                    pr=issue_state.pr,
-                    branch=issue_state.branch,
-                )
-            else:
-                issue_state.last_seen_issue_updated_at = issue_after.updated_at
-                issue_state.last_seen_allowed_issue_digest = (
-                    issue_digest_cur if issue_digest_cur is not None else issue_after_digest
-                )
-            # An unpushed branch publishes the merge with its first push, so it needs no notice.
-            if (
-                issue_state.branch
-                and not issue_state.run_failed
-                and rt.git.remote_branch_exists(cwd=rt.managed_dir, remote="origin", branch=issue_state.branch)
-                and not rt.git.is_ancestor(cwd=rt.managed_dir, ancestor=default_ref, descendant=f"origin/{issue_state.branch}")
-            ):
-                _log("default branch sync still needed after codex", level="warn", issue=issue_full.number,
-                     branch=issue_state.branch, default_sha=_short_sha(default_branch_sha))
-                _notice_once(rt=rt, issue_state=issue_state, issue_number=issue_full.number,
-                             key=f"default-sync:{default_branch_sha}",
-                             body=f"`{default_ref}` is not merged into the remote `{issue_state.branch}` yet. "
-                                  "Reply `retrigger` so Codex can finish the merge and autocoder can push it.")
-
-            if issue_state.pr is not None:
-                pr_full_after = rt.gh.view_pr(number=issue_state.pr, include_comments=True)
-                pr_after_digest = _trusted_pr_activity_digest(
-                    issue_author=issue_full.author,
-                    pr=pr_full_after,
-                    allowed_logins=_cfg_allowed_logins(rt.cfg),
-                )
-                baseline_pr_digest = (
-                    pr_digest_cur
-                    if pr_digest_cur is not None
-                    else pr_allowed_human_activity_digest(
-                        allowed_logins=_cfg_allowed_logins(rt.cfg),
-                        comments=(),
-                        reviews=(),
-                        review_comments=(),
-                        issue_author=issue_full.author,
-                    )
-                )
-                pr_changed_during_codex = pr_after_digest != baseline_pr_digest
-                if pr_changed_during_codex:
-                    issue_state.last_seen_allowed_pr_digest = baseline_pr_digest
-                    _log(
-                        "issue-author PR updates arrived during codex run; scheduling follow-up",
-                        issue=issue_full.number,
-                        pr=issue_state.pr,
-                        branch=issue_state.branch,
-                    )
-                else:
-                    issue_state.last_seen_pr_updated_at = pr_full_after.updated_at
-                    issue_state.last_seen_allowed_pr_digest = baseline_pr_digest
-            else:
-                issue_state.last_seen_pr_updated_at = None
-                issue_state.last_seen_allowed_pr_digest = None
+            elif outcome == "cleaned_up":
+                cleaned_up += 1
         except KeyboardInterrupt:
             raise
         except Exception as e:

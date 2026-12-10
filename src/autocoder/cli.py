@@ -16,7 +16,7 @@ def _completion_script(shell: str) -> str:
 _autocoder_completion() {
   local cur prev words cword
   _init_completion || return
-  local commands="run doctor dry-run completion help"
+  local commands="run doctor dry-run completion"
   if [[ ${cword} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${commands}" -- "${cur}") )
     return
@@ -43,7 +43,6 @@ _autocoder() {
     'doctor:run non-mutating preflight checks'
     'dry-run:print planned execution order without mutating state'
     'completion:print shell completion script'
-    'help:show help text'
   )
   if (( CURRENT == 2 )); then
     _describe 'command' commands

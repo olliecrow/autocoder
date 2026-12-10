@@ -52,6 +52,24 @@ def _sha256_hexdigest(obj: object) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _trusted_item_ids(
+    items: Iterable[tuple[str, str, str]],
+    *,
+    allowed: frozenset[str],
+    issue_actor: str,
+) -> list[str]:
+    kept_ids: list[str] = []
+    for item_id, author, body in items:
+        author_norm = normalize_login(author)
+        if author_norm not in allowed or is_autocoder_comment(body):
+            continue
+        if issue_actor and author_norm != issue_actor:
+            continue
+        kept_ids.append(item_id or "")
+    kept_ids.sort()
+    return kept_ids
+
+
 def issue_allowed_human_activity_digest(
     *,
     comments: Iterable[tuple[str, str, str, str]],
@@ -74,16 +92,13 @@ def issue_allowed_human_activity_digest(
     - Ignores edits to comments: digest is based on stable comment IDs only.
     - When `issue_author` is provided, only comment IDs from that same login are included.
     """
+    allowed = normalize_allowed_logins(allowed_logins)
     issue_actor = normalize_login(issue_author or "")
-    kept_ids: list[str] = []
-    for cid, author, _updated_at, body in comments:
-        if not is_allowed_human_comment(author=author, body=body, allowed_logins=allowed_logins):
-            continue
-        if issue_actor and normalize_login(author) != issue_actor:
-            continue
-        kept_ids.append(cid or "")
-
-    kept_ids.sort()
+    kept_ids = _trusted_item_ids(
+        ((cid, author, body) for cid, author, _updated_at, body in comments),
+        allowed=allowed,
+        issue_actor=issue_actor,
+    )
 
     payload = {
         "issue_body": trusted_issue_body or "",
@@ -112,36 +127,32 @@ def pr_allowed_human_activity_digest(
     Notes:
     - Ignores edits: digest is based on stable PR comment/review IDs only.
     """
+    allowed = normalize_allowed_logins(allowed_logins)
     issue_actor = normalize_login(issue_author or "")
-    kept_comment_ids: list[str] = []
-    for cid, author, _updated_at, body in comments:
-        if not is_allowed_human_comment(author=author, body=body, allowed_logins=allowed_logins):
-            continue
-        if issue_actor and normalize_login(author) != issue_actor:
-            continue
-        kept_comment_ids.append(cid or "")
+    kept_comment_ids = _trusted_item_ids(
+        ((cid, author, body) for cid, author, _updated_at, body in comments),
+        allowed=allowed,
+        issue_actor=issue_actor,
+    )
+    kept_review_ids = (
+        _trusted_item_ids(
+            ((rid, author, body) for rid, author, _submitted_at, _state, body in reviews),
+            allowed=allowed,
+            issue_actor=issue_actor,
+        )
+        if reviews is not None
+        else []
+    )
+    kept_review_comment_ids = (
+        _trusted_item_ids(
+            ((rcid, author, body) for rcid, author, _updated_at, body in review_comments),
+            allowed=allowed,
+            issue_actor=issue_actor,
+        )
+        if review_comments is not None
+        else []
+    )
 
-    kept_review_ids: list[str] = []
-    if reviews is not None:
-        for rid, author, _submitted_at, _state, body in reviews:
-            if not is_allowed_human_comment(author=author, body=body, allowed_logins=allowed_logins):
-                continue
-            if issue_actor and normalize_login(author) != issue_actor:
-                continue
-            kept_review_ids.append(rid or "")
-
-    kept_review_comment_ids: list[str] = []
-    if review_comments is not None:
-        for rcid, author, _updated_at, body in review_comments:
-            if not is_allowed_human_comment(author=author, body=body, allowed_logins=allowed_logins):
-                continue
-            if issue_actor and normalize_login(author) != issue_actor:
-                continue
-            kept_review_comment_ids.append(rcid or "")
-
-    kept_comment_ids.sort()
-    kept_review_ids.sort()
-    kept_review_comment_ids.sort()
     payload: dict[str, list[str]] = {"comments": kept_comment_ids, "reviews": kept_review_ids}
     if kept_review_comment_ids:
         payload["review_comments"] = kept_review_comment_ids

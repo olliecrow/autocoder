@@ -89,3 +89,15 @@ def test_render_skills_for_prompt_reports_empty_catalog() -> None:
     out = render_skills_for_prompt(())
 
     assert out == "- No project or local skills were discovered for this run."
+
+
+def test_discover_local_skills_bounds_scan_incrementally(tmp_path: Path) -> None:
+    codex_home = tmp_path / "codex-home"
+    for idx in range(5):
+        skill = codex_home / "skills" / f"skill-{idx}" / "SKILL.md"
+        skill.parent.mkdir(parents=True, exist_ok=True)
+        skill.write_text(f"---\nname: skill-{idx}\n---\n", encoding="utf-8")
+
+    skills = discover_local_skills(env={"CODEX_HOME": str(codex_home)}, home=tmp_path / "home", max_scan=2)
+    assert tuple(s.name for s in skills) == ("skill-0", "skill-1")
+    assert discover_local_skills(env={"CODEX_HOME": str(codex_home)}, home=tmp_path / "home", max_scan=0) == ()

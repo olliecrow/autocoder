@@ -114,9 +114,6 @@ class GitClient:
             return branch.removeprefix("origin/")
         return ""
 
-    def remote_set_url(self, *, cwd: Path, name: str, url: str) -> None:
-        self._git(["remote", "set-url", "--", name, url], cwd=cwd)
-
     def remote_get_url(self, *, cwd: Path, name: str) -> str:
         out = self._git(["remote", "get-url", "--", name], cwd=cwd)
         return out.strip()
