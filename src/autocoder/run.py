@@ -9,7 +9,6 @@ import sys
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
 from pathlib import Path
 
 from ._runner import CommandError, CommandTimeout, SubprocessRunner
@@ -26,6 +25,36 @@ from .gh import GhClient, IssueDetail, IssueSummary, LabelDef, PullRequestDetail
 from .git import GitClient, ensure_local_excludes, ensure_worktree_env
 from .instance import ensure_instance_id
 from .lock import acquire_session_lock
+from .log import (
+    _LOG_LEVELS as _LOG_LEVELS,
+)
+from .log import (
+    _format_command_for_log as _format_command_for_log,
+)
+from .log import (
+    _format_log_value as _format_log_value,
+)
+from .log import (
+    _log as _log,
+)
+from .log import (
+    _log_exception as _log_exception,
+)
+from .log import (
+    _now_ts as _now_ts,
+)
+from .log import (
+    _sanitize_log_obj as _sanitize_log_obj,
+)
+from .log import (
+    _sanitize_log_text as _sanitize_log_text,
+)
+from .log import (
+    _truncate as _truncate,
+)
+from .log import (
+    read_log_level,
+)
 from .paths import (
     global_config_path,
     instance_id_path,
@@ -58,17 +87,6 @@ _LABEL_CLAIMED = "autocoder:claimed"
 _LABEL_NEEDS_INFO = "autocoder:needs-info"
 
 
-_LOG_LEVELS: dict[str, int] = {
-    "debug": 10,
-    "info": 20,
-    "warn": 30,
-    "warning": 30,
-    "error": 40,
-}
-_LOG_LEVEL = (os.environ.get("AUTOCODER_LOG_LEVEL") or "info").strip().lower()
-_LOG_LEVEL_NUM = _LOG_LEVELS.get(_LOG_LEVEL, _LOG_LEVELS["info"])
-
-
 @dataclass(frozen=True)
 class _Runtime:
     repo: RepoSpec
@@ -83,63 +101,6 @@ class _Runtime:
     codex: CodexClient
     # The authenticated `gh` login that opens autocoder's own PRs.
     gh_login: str = ""
-
-
-def _now_ts() -> str:
-    return datetime.now(UTC).astimezone().isoformat(timespec="seconds")
-
-
-def _sanitize_log_text(text: str, *, managed_dir: Path | None = None) -> str:
-    # Avoid leaking local machine paths or secrets in logs by default.
-    cleaned = (text or "").replace(str(Path.home()), "~")
-    return redact_for_repo(cleaned, managed_dir=managed_dir)
-
-
-def _sanitize_log_obj(val: object) -> object:
-    if val is None or isinstance(val, (bool, int, float)):
-        return val
-    if isinstance(val, Path):
-        return _sanitize_log_text(str(val))
-    if isinstance(val, str):
-        return _sanitize_log_text(val)
-    if isinstance(val, (list, tuple, set, frozenset)):
-        return [_sanitize_log_obj(x) for x in val]
-    if isinstance(val, dict):
-        return {_sanitize_log_text(str(k)): _sanitize_log_obj(v) for k, v in val.items()}
-    return _sanitize_log_text(str(val))
-
-
-def _format_log_value(val: object) -> str:
-    if val is None:
-        return "null"
-    if isinstance(val, Path):
-        return _sanitize_log_text(str(val))
-    if isinstance(val, (bool, int, float)):
-        return str(val)
-    if isinstance(val, (list, tuple, set, frozenset)):
-        return json.dumps(_sanitize_log_obj(val), ensure_ascii=True)
-    if isinstance(val, dict):
-        return json.dumps(_sanitize_log_obj(val), ensure_ascii=True, sort_keys=True)
-
-    s = _sanitize_log_text(str(val))
-    if not s:
-        return '""'
-    if any(c.isspace() for c in s) or any(c in s for c in '\\"='):
-        return json.dumps(s, ensure_ascii=True)
-    return s
-
-
-def _log(msg: str, *, level: str = "info", **fields: object) -> None:
-    lvl = (level or "info").strip().lower()
-    lvl_num = _LOG_LEVELS.get(lvl, _LOG_LEVELS["info"])
-    if lvl_num < _LOG_LEVEL_NUM:
-        return
-
-    kv = " ".join(f"{k}={_format_log_value(v)}" for k, v in fields.items() if v is not None)
-    line = f"{_now_ts()} [autocoder] {lvl.upper():5} {_sanitize_log_text(msg)}"
-    if kv:
-        line += f" {kv}"
-    print(line, file=sys.stderr, flush=True)
 
 
 def _short_sha(sha: str | None) -> str | None:
@@ -157,103 +118,6 @@ def _cfg_allowed_logins(cfg: Config | object) -> tuple[str, ...]:
         norm = normalize_login(raw)
         return (norm,) if norm else ()
     return tuple(raw or ())
-
-
-def _truncate(text: str | bytes, *, limit: int = 4000) -> str:
-    if isinstance(text, bytes):
-        t = text.decode("utf-8", errors="replace")
-    else:
-        t = text or ""
-    if len(t) <= limit:
-        return t
-    return t[:limit] + f"\n... (truncated {len(t) - limit} chars)\n"
-
-
-def _format_command_for_log(args: list[str]) -> str:
-    """
-    Render a command safely for logs:
-    - redact large free-form bodies (for example `gh ... --body ...`, `gh ... --comment ...`)
-    - cap argument length/count to avoid log spam
-    """
-    redact_next_for = {
-        "--body",
-        "-b",
-        "--comment",
-        "-c",
-        "--title",
-        "-t",
-        "--message",
-        "-m",
-    }
-
-    out: list[str] = []
-    max_args = 60
-    max_arg_len = 200
-
-    i = 0
-    while i < len(args) and len(out) < max_args:
-        a = args[i]
-        key, has_eq, rest = a.partition("=")
-        if has_eq and key in redact_next_for:
-            out.append(_sanitize_log_text(key) + "=<redacted>")
-            i += 1
-            continue
-        if a in redact_next_for:
-            out.append(_sanitize_log_text(a))
-            if i + 1 < len(args):
-                out.append("<redacted>")
-                i += 2
-            else:
-                i += 1
-            continue
-
-        s = _sanitize_log_text(a)
-        if len(s) > max_arg_len:
-            s = s[:max_arg_len] + f"...<{len(s)}>"
-        out.append(s)
-        i += 1
-
-    remaining = len(args) - i
-    if remaining > 0:
-        out.append(f"...(+{remaining} args)")
-
-    return " ".join(out)
-
-
-def _log_exception(msg: str, e: BaseException, *, level: str = "error", **fields: object) -> None:
-    if isinstance(e, CommandError):
-        res = e.result
-        _log(
-            msg,
-            level=level,
-            exc_type=type(e).__name__,
-            returncode=res.returncode,
-            cmd=_format_command_for_log(res.args),
-            **fields,
-        )
-        if res.stderr.strip():
-            _log("command stderr", level="debug", stderr=_truncate(_sanitize_log_text(res.stderr)))
-        if res.stdout.strip():
-            _log("command stdout", level="debug", stdout=_truncate(_sanitize_log_text(res.stdout)))
-        return
-
-    if isinstance(e, CommandTimeout):
-        _log(
-            msg,
-            level=level,
-            exc_type=type(e).__name__,
-            timeout_s=e.timeout_s,
-            cmd=_format_command_for_log(e.argv),
-            **fields,
-        )
-        if (e.stderr or "").strip():
-            _log("command stderr", level="debug", stderr=_truncate(_sanitize_log_text(e.stderr)))
-        if (e.stdout or "").strip():
-            _log("command stdout", level="debug", stdout=_truncate(_sanitize_log_text(e.stdout)))
-        return
-
-    err = _sanitize_log_text(str(e).strip() or repr(e))
-    _log(msg, level=level, exc_type=type(e).__name__, error=err, **fields)
 
 
 def _sanitize_for_github(text: str, *, redactions: Iterable[str]) -> str:
@@ -2696,6 +2560,7 @@ def run_session(*, repo_ssh_url: str) -> int:
         cfg = load_config(global_path=global_config_path(), repo_path=repo_config_path(repo))
         if not cfg.allowed_github_logins:
             raise ValueError('no allowed_github_logins configured; add allowed_github_logins = ["<login>"] to ~/autocoder/config.toml')
+        log_level = read_log_level()
         codex = CodexClient(runner=runner, sandbox=cfg.codex_sandbox)
         managed_dir = managed_clone_dir(repo)
         state_path = repo_state_dir(repo) / "state.json"
@@ -2716,7 +2581,7 @@ def run_session(*, repo_ssh_url: str) -> int:
         state_path=state_path,
         lock_path=lock_path,
         poll_seconds=_POLL_SECONDS,
-        log_level=_LOG_LEVEL,
+        log_level=log_level,
         allowlisted_logins=sorted(cfg.allowed_github_logins),
         mentions=cfg.mentions,
     )

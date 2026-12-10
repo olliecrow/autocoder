@@ -496,7 +496,7 @@ def test_run_logging_helpers_redact_nested_dicts_lists_and_commit_message_args(m
     token = 'ASIA' + 'A1B2C3D4E5F6G7H8'
     home = str(Path.home())
     monkeypatch.setenv('DEPLOY_SECRET', 'deploy-' + 'secret-555')
-    monkeypatch.setattr(runmod, '_LOG_LEVEL_NUM', 10)
+    monkeypatch.setenv('AUTOCODER_LOG_LEVEL', 'debug')
 
     nested = {
         'outer': [f'{home}/dir', {'inner': f'tok={token}', 'env': 'deploy-' + 'secret-555'}],

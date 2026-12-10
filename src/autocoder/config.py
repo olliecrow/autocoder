@@ -6,6 +6,8 @@ from pathlib import Path
 
 from .security import normalize_login
 
+_SUPPORTED_KEYS = frozenset({"allowed_github_logins", "mentions", "codex_sandbox"})
+
 
 @dataclass(frozen=True)
 class Config:
@@ -19,7 +21,16 @@ class Config:
 def _load_toml(path: Path) -> dict:
     if not path.exists():
         return {}
-    return tomllib.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"invalid TOML in {path}: {exc}") from exc
+    unknown = sorted(set(data.keys()) - _SUPPORTED_KEYS)
+    if unknown:
+        supported = ", ".join(sorted(_SUPPORTED_KEYS))
+        keys = ", ".join(unknown)
+        raise ValueError(f"unknown config key(s) in {path}: {keys} (supported keys: {supported})")
+    return data
 
 
 def _load_login_list(raw: object, *, key: str, source: Path | None) -> tuple[str, ...]:
@@ -57,6 +68,7 @@ def load_config(*, global_path: Path, repo_path: Path) -> Config:
         if "allowed_github_logins" in r
         else global_path if "allowed_github_logins" in g else None
     )
+    sandbox_source = repo_path if "codex_sandbox" in r else global_path if "codex_sandbox" in g else None
     mentions = _load_login_list(
         r.get("mentions", g.get("mentions")),
         key="mentions",
@@ -69,8 +81,11 @@ def load_config(*, global_path: Path, repo_path: Path) -> Config:
     )
 
     sandbox = r.get("codex_sandbox", g.get("codex_sandbox", "workspace-write"))
-    if sandbox not in ("workspace-write", "danger-full-access"):
-        raise ValueError("codex_sandbox must be workspace-write or danger-full-access")
+    if not isinstance(sandbox, str) or sandbox not in ("workspace-write", "danger-full-access"):
+        location = f" in {sandbox_source}" if sandbox_source is not None else ""
+        raise ValueError(
+            f"invalid config key codex_sandbox{location}: must be workspace-write or danger-full-access"
+        )
     return Config(
         codex_sandbox=sandbox,
         mentions=mentions,

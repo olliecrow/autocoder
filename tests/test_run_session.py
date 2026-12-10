@@ -40,7 +40,7 @@ def test_run_session_releases_lock_when_initialization_fails(
     assert released
 
 
-@pytest.mark.parametrize('case', ['url', 'empty', 'toml', 'timeout', 'state'])
+@pytest.mark.parametrize('case', ['url', 'empty', 'toml', 'timeout', 'log_level', 'state'])
 def test_setup_errors_are_clear_before_external_actions(tmp_path, monkeypatch, capsys, case):
     from autocoder.config import Config
     monkeypatch.setattr(run, 'instance_id_path', lambda: tmp_path / 'home' / 'instance_id')
@@ -54,6 +54,8 @@ def test_setup_errors_are_clear_before_external_actions(tmp_path, monkeypatch, c
         monkeypatch.setattr(run, 'load_config', bad_config)
     if case == 'timeout':
         monkeypatch.setenv('AUTOCODER_CODEX_TIMEOUT_S', 'bad')
+    if case == 'log_level':
+        monkeypatch.setenv('AUTOCODER_LOG_LEVEL', 'noisy')
     if case == 'state':
         (tmp_path / 'state').mkdir()
         (tmp_path / 'state' / 'state.json').write_text('{')
