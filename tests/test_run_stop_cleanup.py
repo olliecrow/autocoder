@@ -101,3 +101,48 @@ def test_run_one_iteration_removes_lock_labels_when_issue_author_not_allowlisted
 
     assert state.issues == {}
     assert gh.removed == [(1, ("autocoder:claimed", "autocoder:needs-info"))]
+
+
+def test_cleanup_local_logs_errors_removes_orphan_inside_worktrees_and_refuses_outside(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    import autocoder.run as runmod
+    from autocoder._runner import CmdResult, CommandError
+
+    wt_root = tmp_path / "worktrees"
+    orphan = wt_root / "issue-1"
+    orphan.mkdir(parents=True)
+    (orphan / "leftover.txt").write_text("hi", encoding="utf-8")
+
+    class _FailingGit(_GitStub):
+        def worktree_remove(self, *, repo_dir: Path, worktree_path: Path) -> None:
+            raise CommandError(result=CmdResult(args=["git", "worktree", "remove"], returncode=1, stdout="", stderr="not a worktree"))
+
+        def delete_local_branch(self, *, cwd: Path, branch: str) -> None:
+            raise CommandError(result=CmdResult(args=["git", "branch", "-D"], returncode=1, stdout="", stderr="not found"))
+
+    rt = SimpleNamespace(
+        repo=SimpleNamespace(owner="owner", name="repo", full_name="owner/repo"),
+        managed_dir=tmp_path / "managed",
+        git=_FailingGit(),
+    )
+    monkeypatch.setattr(runmod, "worktrees_dir", lambda repo: wt_root)
+    monkeypatch.setattr(runmod, "issue_worktree_dir", lambda repo, num: orphan)
+
+    runmod._cleanup_local(rt=rt, issue_number=1, issue_state=IssueState(branch="autocoder/issue-1-test"))
+
+    assert not orphan.exists()
+    err = capsys.readouterr().err
+    assert "unable to remove git worktree" in err
+    assert "unable to delete local issue branch" in err
+
+    # Outside worktrees_dir must NEVER be deleted.
+    outside = tmp_path / "outside-dir"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("safe", encoding="utf-8")
+    monkeypatch.setattr(runmod, "issue_worktree_dir", lambda repo, num: outside)
+    runmod._cleanup_local(rt=rt, issue_number=2, issue_state=IssueState(branch="autocoder/issue-2-test"))
+    assert outside.exists()
+    assert (outside / "keep.txt").read_text(encoding="utf-8") == "safe"

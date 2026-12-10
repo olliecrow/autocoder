@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import sys
 import time
@@ -32,6 +33,7 @@ from .paths import (
     managed_clone_dir,
     repo_config_path,
     repo_state_dir,
+    worktrees_dir,
 )
 from .repo import RepoSpec, parse_repo_ssh_url, remote_matches_repo, slugify
 from .security import (
@@ -1013,21 +1015,80 @@ def _refuse_likely_secret_push(*, rt: _Runtime, worktree_dir: Path, branch: str)
                            "Remove it from the local branch history, then reply retrigger")
 
 
+def _save_state_if_configured(rt: _Runtime, state: RepoState | None) -> None:
+    if state is None:
+        return
+    state_path = getattr(rt, "state_path", None)
+    if not isinstance(state_path, Path):
+        return
+    save_repo_state(state_path, state)
+
+
 def _cleanup_local(*, rt: _Runtime, issue_number: int, issue_state: IssueState) -> None:
     worktree_dir = issue_worktree_dir(rt.repo, issue_number)
     if worktree_dir.exists():
         try:
             rt.git.worktree_remove(repo_dir=rt.managed_dir, worktree_path=worktree_dir)
-        except CommandError:
-            pass
+        except CommandError as e:
+            _log_exception(
+                "unable to remove git worktree",
+                e,
+                level="warn",
+                issue=issue_number,
+                worktree_dir=worktree_dir,
+            )
 
-    rt.git.worktree_prune(repo_dir=rt.managed_dir)
+    try:
+        rt.git.worktree_prune(repo_dir=rt.managed_dir)
+    except CommandError as e:
+        _log_exception(
+            "unable to prune git worktrees",
+            e,
+            level="warn",
+            issue=issue_number,
+        )
+
+    if worktree_dir.exists() or worktree_dir.is_symlink():
+        root = worktrees_dir(rt.repo).resolve()
+        if worktree_dir.is_symlink():
+            _log(
+                "refusing to delete symlinked worktree path",
+                level="warn",
+                issue=issue_number,
+                worktree_dir=worktree_dir,
+            )
+        else:
+            resolved = worktree_dir.resolve()
+            if resolved != root and resolved.is_relative_to(root):
+                try:
+                    shutil.rmtree(worktree_dir)
+                except OSError as e:
+                    _log_exception(
+                        "unable to remove orphan worktree directory",
+                        e,
+                        level="warn",
+                        issue=issue_number,
+                        worktree_dir=worktree_dir,
+                    )
+            else:
+                _log(
+                    "refusing to remove orphan worktree outside worktrees_dir",
+                    level="warn",
+                    issue=issue_number,
+                    worktree_dir=worktree_dir,
+                )
 
     if issue_state.branch and issue_state.branch.startswith("autocoder/"):
         try:
             rt.git.delete_local_branch(cwd=rt.managed_dir, branch=issue_state.branch)
-        except CommandError:
-            pass
+        except CommandError as e:
+            _log_exception(
+                "unable to delete local issue branch",
+                e,
+                level="warn",
+                issue=issue_number,
+                branch=issue_state.branch,
+            )
 
 
 def _cleanup_remote_branch(*, rt: _Runtime, branch: str | None) -> None:
@@ -1499,6 +1560,7 @@ def _maybe_run_codex(
     pr: PullRequestDetail | None,
     worktree_dir: Path,
     trigger_reasons: tuple[str, ...],
+    state: RepoState | None = None,
 ) -> None:
     _sync_issue_author_attachments(rt=rt, issue=issue, pr=pr, worktree_dir=worktree_dir)
     trusted_context_path = _prepare_trusted_thread_context(
@@ -1551,9 +1613,12 @@ def _maybe_run_codex(
             issue_state.merge_staged_paths = tuple(
                 p for p in rt.git.staged_paths(cwd=worktree_dir) if p not in conflict
             )
+            _save_state_if_configured(rt, state)
     else:
-        issue_state.merge_conflict_paths = ()
-        issue_state.merge_staged_paths = ()
+        if issue_state.merge_conflict_paths or issue_state.merge_staged_paths:
+            issue_state.merge_conflict_paths = ()
+            issue_state.merge_staged_paths = ()
+            _save_state_if_configured(rt, state)
     t0 = time.time()
     try:
         out = rt.codex.run_exec(workdir=worktree_dir, prompt=prompt, schema_path=schema_path, output_path=output_path)
@@ -2033,6 +2098,7 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
                     st = IssueState(branch=claimed_branch, pr=None)
                     _reset_issue_cursors(st)
                     state.issues[it.number] = st
+                    _save_state_if_configured(rt, state)
                     adopted += 1
                 continue
 
@@ -2046,6 +2112,7 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
             st = IssueState(branch=branch, pr=None)
             _reset_issue_cursors(st)
             state.issues[it.number] = st
+            _save_state_if_configured(rt, state)
             claimed += 1
         except KeyboardInterrupt:
             raise
@@ -2329,6 +2396,10 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
                     issue_author_input_changed = True
 
             if issue_state.run_failed and not issue_author_input_changed:
+                issue_state.last_seen_issue_updated_at = issue_meta.updated_at
+                if pr_updated_at is not None:
+                    issue_state.last_seen_pr_updated_at = pr_updated_at
+                issue_state.last_seen_default_branch_sha = default_branch_sha
                 continue
             if not allowed_changed:
                 # Something changed on GitHub, but not in issue-author instructions.
@@ -2420,6 +2491,7 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
                     pr=pr_meta,
                     worktree_dir=worktree_dir,
                     trigger_reasons=tuple(trigger_reasons),
+                    state=state,
                 )
                 # Keep a default-sync key so each default-branch SHA gets at most one sync notice.
                 if not issue_state.run_failed and not (issue_state.last_notice or "").startswith("default-sync:"):
@@ -2448,6 +2520,9 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
             ran_codex += 1
             # Changes left by a completed run wait for new issue-author input.
             issue_state.local_changes_after_run = _local_recovery_needed(rt=rt, issue_number=issue_full.number)
+            # One merge-sync attempt per default-branch SHA; record before post-run GitHub reads so a
+            # transient view_issue failure cannot trigger a duplicate default-branch sync on the next poll.
+            issue_state.last_seen_default_branch_sha = default_branch_sha
 
             # Refresh cursors after any actions. If trusted issue-author input changed while codex
             # was running, keep cursors behind so the next poll schedules a follow-up run.
@@ -2470,8 +2545,6 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
                 issue_state.last_seen_allowed_issue_digest = (
                     issue_digest_cur if issue_digest_cur is not None else issue_after_digest
                 )
-            # One merge-sync attempt per default-branch SHA; new issue-author input allows another.
-            issue_state.last_seen_default_branch_sha = default_branch_sha
             # An unpushed branch publishes the merge with its first push, so it needs no notice.
             if (
                 issue_state.branch
@@ -2493,8 +2566,20 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
                     pr=pr_full_after,
                     allowed_logins=_cfg_allowed_logins(rt.cfg),
                 )
-                pr_changed_during_codex = bool(pr_digest_cur is not None and pr_after_digest != pr_digest_cur)
+                baseline_pr_digest = (
+                    pr_digest_cur
+                    if pr_digest_cur is not None
+                    else pr_allowed_human_activity_digest(
+                        allowed_logins=_cfg_allowed_logins(rt.cfg),
+                        comments=(),
+                        reviews=(),
+                        review_comments=(),
+                        issue_author=issue_full.author,
+                    )
+                )
+                pr_changed_during_codex = pr_after_digest != baseline_pr_digest
                 if pr_changed_during_codex:
+                    issue_state.last_seen_allowed_pr_digest = baseline_pr_digest
                     _log(
                         "issue-author PR updates arrived during codex run; scheduling follow-up",
                         issue=issue_full.number,
@@ -2503,9 +2588,7 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
                     )
                 else:
                     issue_state.last_seen_pr_updated_at = pr_full_after.updated_at
-                    issue_state.last_seen_allowed_pr_digest = (
-                        pr_digest_cur if pr_digest_cur is not None else pr_after_digest
-                    )
+                    issue_state.last_seen_allowed_pr_digest = baseline_pr_digest
             else:
                 issue_state.last_seen_pr_updated_at = None
                 issue_state.last_seen_allowed_pr_digest = None
@@ -2521,6 +2604,8 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
                 pr=issue_state.pr,
             )
             continue
+        finally:
+            _save_state_if_configured(rt, state)
 
     if ran_codex == 0:
         _log("idle: no triggers", next_poll_seconds=_POLL_SECONDS)
@@ -2583,69 +2668,73 @@ def run_session(*, repo_ssh_url: str) -> int:
     def _sigterm_handler(signum: int, frame) -> None:  # type: ignore[no-untyped-def]
         raise KeyboardInterrupt
 
-    signal.signal(signal.SIGTERM, _sigterm_handler)
+    previous_sigterm_handler = signal.signal(signal.SIGTERM, _sigterm_handler)
 
     try:
-        lock = acquire_session_lock(
-            path=lock_path,
-            metadata={
-                "repo": repo.full_name,
-                "instance_id": inst,
-            },
+        try:
+            lock = acquire_session_lock(
+                path=lock_path,
+                metadata={
+                    "repo": repo.full_name,
+                    "instance_id": inst,
+                },
+            )
+        except RuntimeError as e:
+            _log_exception("unable to acquire session lock", e, repo=repo.full_name)
+            return 2
+
+        _log("session lock acquired", repo=repo.full_name, lock_path=lock_path)
+        git = GitClient(runner=runner)
+        gh = GhClient(runner=runner, repo=repo.full_name,
+                      redact=lambda text: redact_for_repo(text, managed_dir=managed_dir))
+
+        rt = _Runtime(
+            repo=repo,
+            instance_id=inst,
+            cfg=cfg,
+            default_branch="",
+            managed_dir=managed_dir,
+            state_path=state_path,
+            runner=runner,
+            git=git,
+            gh=gh,
+            codex=codex,
         )
-    except RuntimeError as e:
-        _log_exception("unable to acquire session lock", e, repo=repo.full_name)
-        return 2
 
-    _log("session lock acquired", repo=repo.full_name, lock_path=lock_path)
-    git = GitClient(runner=runner)
-    gh = GhClient(runner=runner, repo=repo.full_name,
-                  redact=lambda text: redact_for_repo(text, managed_dir=managed_dir))
-
-    rt = _Runtime(
-        repo=repo,
-        instance_id=inst,
-        cfg=cfg,
-        default_branch="",
-        managed_dir=managed_dir,
-        state_path=state_path,
-        runner=runner,
-        git=git,
-        gh=gh,
-        codex=codex,
-    )
-
-    try:
-        state = load_repo_state(rt.state_path)
-        _ensure_managed_clone(rt=rt)
-        rt = replace(rt, default_branch=_discover_default_branch(rt=rt), gh_login=_resolve_gh_login(gh))
-        _ensure_labels(rt=rt)
-    except BaseException:
-        lock.release()
-        raise
-    _log(
-        "session initialized",
-        repo=repo.full_name,
-        default_branch=rt.default_branch,
-        active_issues=tuple(sorted(state.issues.keys())),
-    )
-
-    try:
-        while True:
+        try:
             try:
-                _run_one_iteration(rt=rt, state=state)
-            except Exception as e:
-                _log_exception("iteration error", e, repo=repo.full_name, active_issues=tuple(sorted(state.issues.keys())))
-            finally:
-                save_repo_state(rt.state_path, state)
-
-            try:
-                time.sleep(_POLL_SECONDS)
+                state = load_repo_state(rt.state_path)
+                _ensure_managed_clone(rt=rt)
+                rt = replace(rt, default_branch=_discover_default_branch(rt=rt), gh_login=_resolve_gh_login(gh))
+                _ensure_labels(rt=rt)
             except KeyboardInterrupt:
-                _log("interrupted during sleep; exiting")
+                _log("interrupted during startup; exiting")
                 return 130
-    except KeyboardInterrupt:
-        _log("interrupted; exiting")
-        return 130
+            _log(
+                "session initialized",
+                repo=repo.full_name,
+                default_branch=rt.default_branch,
+                active_issues=tuple(sorted(state.issues.keys())),
+            )
+
+            while True:
+                try:
+                    _run_one_iteration(rt=rt, state=state)
+                except Exception as e:
+                    _log_exception("iteration error", e, repo=repo.full_name, active_issues=tuple(sorted(state.issues.keys())))
+                finally:
+                    save_repo_state(rt.state_path, state)
+
+                try:
+                    time.sleep(_POLL_SECONDS)
+                except KeyboardInterrupt:
+                    _log("interrupted during sleep; exiting")
+                    return 130
+        except KeyboardInterrupt:
+            _log("interrupted; exiting")
+            return 130
+        finally:
+            lock.release()
     finally:
-        lock.release()
+        if previous_sigterm_handler is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm_handler)

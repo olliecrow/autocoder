@@ -72,3 +72,44 @@ def test_instance_directory_is_private(tmp_path):
     ensure_instance_id(path)
     assert path.parent.stat().st_mode & 0o777 == 0o700
     assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_run_session_handles_startup_interrupt_and_restores_sigterm_handler(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import signal
+
+    released = False
+
+    class _Lock:
+        def release(self) -> None:
+            nonlocal released
+            released = True
+
+    sentinel_prev = object()
+    signal_calls: list[tuple[int, object]] = []
+
+    def _fake_signal(sig: int, handler: object) -> object:
+        signal_calls.append((sig, handler))
+        return sentinel_prev
+
+    monkeypatch.setattr(run.signal, "signal", _fake_signal)
+    monkeypatch.setattr(run, "ensure_instance_id", lambda path: "instance-id")
+    monkeypatch.setattr(
+        run,
+        "load_config",
+        lambda **kwargs: SimpleNamespace(allowed_github_logins=("trusted-user",), mentions=(), codex_sandbox="workspace-write"),
+    )
+    monkeypatch.setattr(run, "managed_clone_dir", lambda repo: tmp_path / "repo")
+    monkeypatch.setattr(run, "repo_state_dir", lambda repo: tmp_path / "state")
+    monkeypatch.setattr(run, "acquire_session_lock", lambda **kwargs: _Lock())
+    monkeypatch.setattr(run, "_ensure_managed_clone", lambda **kwargs: (_ for _ in ()).throw(KeyboardInterrupt))
+
+    rc = run.run_session(repo_ssh_url="git@github.com:owner/repo.git")
+
+    assert rc == 130
+    assert released is True
+    assert len(signal_calls) == 2
+    assert signal_calls[0][0] == signal.SIGTERM
+    assert signal_calls[1] == (signal.SIGTERM, sentinel_prev)

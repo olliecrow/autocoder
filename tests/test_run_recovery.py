@@ -1007,3 +1007,223 @@ def test_claim_checks_sort_by_created_at_do_not_self_evict_without_label_and_ver
     runmod._run_one_iteration(rt=rt, state=state)
     assert added_labels == []
     assert state.issues == {}
+
+
+def test_incremental_state_persistence_after_claim_merge_conflicts_and_each_issue(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from autocoder.codex import CodexOutput
+    from autocoder.gh import IssueSummary
+    from autocoder.state import load_repo_state
+
+    my_id = "11111111-1111-1111-1111-111111111111"
+    state_path = tmp_path / "state.json"
+    branch = "autocoder/issue-1-first"
+    claim_comment = IssueComment(
+        id="c-claim",
+        author="trusted-user",
+        body=f"[autocoder]\n\ninstance: {my_id}\nbranch: {branch}",
+        created_at="2026-02-13T00:00:00Z",
+        updated_at="2026-02-13T00:00:00Z",
+        url="",
+    )
+    issue1 = IssueDetail(
+        number=1,
+        title="first",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:01:00Z",
+        author="trusted-user",
+        body="work",
+        labels=("autocoder", "autocoder:claimed"),
+        comments=(claim_comment,),
+    )
+    summary1 = IssueSummary(1, "first", issue1.url, "OPEN", issue1.updated_at, ("autocoder", "autocoder:claimed"), "trusted-user")
+
+    snapshots_on_disk: list[dict[int, tuple[str | None, tuple[str, ...]]]] = []
+
+    class _PersistGh(_GhStub):
+        def list_open_issues(self, *, label: str, limit: int = 100):  # type: ignore[no-untyped-def]
+            return [summary1]
+
+        def view_issue(self, *, number: int, include_comments: bool = False) -> IssueDetail:
+            if state_path.exists():
+                loaded = load_repo_state(state_path)
+                snapshots_on_disk.append(
+                    {k: (v.branch, v.merge_conflict_paths) for k, v in loaded.issues.items()}
+                )
+            return issue1
+
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+
+    class _ConflictGit(_GitStub):
+        def merge_in_progress(self, *, cwd: Path) -> bool:
+            return True
+
+        def unmerged_paths(self, *, cwd: Path) -> list[str]:
+            return ["conflict.txt"]
+
+        def staged_paths(self, *, cwd: Path) -> list[str]:
+            return ["clean.txt", "conflict.txt"]
+
+    seen_in_codex: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+
+    class _CheckingCodex:
+        def run_exec(self, *, workdir: Path, prompt: str, schema_path: Path, output_path: Path) -> CodexOutput:
+            loaded = load_repo_state(state_path)
+            seen_in_codex.append(
+                (loaded.issues[1].merge_conflict_paths, loaded.issues[1].merge_staged_paths)
+            )
+            return CodexOutput("no_action", "done", None, None, None, None, ())
+
+    gh = _PersistGh(issue=issue1)
+    git = _ConflictGit(default_sha="base", branch=branch, dirty_status="")
+    rt = SimpleNamespace(
+        repo=SimpleNamespace(owner="owner", name="repo", full_name="owner/repo", host="github.com"),
+        cfg=SimpleNamespace(allowed_github_logins=ALLOWED, mentions=()),
+        instance_id=my_id,
+        managed_dir=tmp_path,
+        state_path=state_path,
+        default_branch="main",
+        gh=gh,
+        git=git,
+        codex=_CheckingCodex(),
+    )
+    monkeypatch.setattr(runmod, "issue_worktree_dir", lambda *args: worktree)
+    monkeypatch.setattr(runmod, "_ensure_worktree", lambda **kwargs: worktree)
+    state = RepoState(issues={})
+
+    runmod._run_one_iteration(rt=rt, state=state)
+
+    # Ownership was persisted right after adoption (seen by subsequent view_issue calls).
+    assert any(1 in snap for snap in snapshots_on_disk)
+    # Conflict/staged paths were persisted to state.json BEFORE codex.run_exec ran.
+    assert seen_in_codex == [(("conflict.txt",), ("clean.txt",))]
+    # Final post-issue state is persisted on disk.
+    final = load_repo_state(state_path)
+    assert final.issues[1].last_seen_default_branch_sha == "base"
+
+
+def test_post_run_cursor_fixes_default_sha_new_pr_midrun_comment_and_run_failed_non_author(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from dataclasses import replace
+
+    from autocoder._runner import CmdResult, CommandError
+    from autocoder.gh import PullRequestComment, PullRequestDetail
+
+    branch = "autocoder/issue-1-test"
+    issue = IssueDetail(
+        number=1,
+        title="t",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        body="work",
+        labels=("autocoder", "autocoder:claimed"),
+        comments=(),
+    )
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    monkeypatch.setattr(runmod, "issue_worktree_dir", lambda *args: worktree)
+    monkeypatch.setattr(runmod, "_ensure_worktree", lambda **kwargs: worktree)
+
+    # 1) Post-run view_issue fails -> last_seen_default_branch_sha is STILL recorded.
+    post_run = {"fail_view": False}
+
+    class _PostFailGh(_GhStub):
+        def view_issue(self, *, number: int, include_comments: bool = False) -> IssueDetail:
+            if post_run["fail_view"]:
+                raise CommandError(result=CmdResult(args=["gh", "issue", "view"], returncode=1, stdout="", stderr="502"))
+            return self._issue
+
+    gh1 = _PostFailGh(issue=issue)
+    git1 = _GitStub(default_sha="sha-new", branch=branch, dirty_status="")
+    state1 = RepoState(issues={1: IssueState(branch=branch, last_seen_default_branch_sha="sha-old")})
+
+    def _run_then_fail_view(**kwargs):
+        post_run["fail_view"] = True
+
+    monkeypatch.setattr(runmod, "_maybe_run_codex", _run_then_fail_view)
+    runmod._run_one_iteration(rt=_iteration_runtime(tmp_path, gh1, git1), state=state1)
+    assert state1.issues[1].last_seen_default_branch_sha == "sha-new"
+
+    # 2) Newly created PR receives a mid-run issue-author comment -> triggers follow-up on next poll.
+    new_pr = PullRequestDetail(
+        number=77,
+        title="PR 77",
+        url="https://example.test/pr/77",
+        state="OPEN",
+        updated_at="2026-02-13T00:02:00Z",
+        author="trusted-user",
+        head_ref_name=branch,
+        base_ref_name="main",
+        is_cross_repository=False,
+        merged_at=None,
+        body="Fixes #1",
+        comments=(
+            PullRequestComment(
+                id="prc1",
+                author="trusted-user",
+                body="please tweak this",
+                created_at="2026-02-13T00:02:00Z",
+                updated_at="2026-02-13T00:02:00Z",
+                url="",
+            ),
+        ),
+        reviews=(),
+    )
+    gh2 = _GhStub(issue=issue)
+    gh2.view_pr = lambda *, number, include_comments=False: new_pr
+    git2 = _GitStub(default_sha="sha-new", branch=branch, dirty_status="")
+    state2 = RepoState(issues={1: IssueState(branch=branch, pr=None)})
+    triggers: list[tuple[str, ...]] = []
+
+    def _create_pr_during_run(**kwargs):
+        triggers.append(kwargs["trigger_reasons"])
+        kwargs["issue_state"].pr = 77
+
+    monkeypatch.setattr(runmod, "_maybe_run_codex", _create_pr_during_run)
+    runmod._run_one_iteration(rt=_iteration_runtime(tmp_path, gh2, git2), state=state2)
+    runmod._run_one_iteration(rt=_iteration_runtime(tmp_path, gh2, git2), state=state2)
+    assert triggers == [("issue_updated",), ("pr_updated",)]
+
+    # 3) Non-author update while run_failed=True advances last_seen_issue_updated_at (no repeated full fetches).
+    other_comment = IssueComment("c-other", "outsider", "chatter", "2026-02-13T00:05:00Z", "2026-02-13T00:05:00Z", "")
+    issue_non_author = replace(issue, updated_at="2026-02-13T00:05:00Z", comments=(other_comment,))
+    full_fetches = {"count": 0}
+
+    class _CountingGh(_GhStub):
+        def view_issue(self, *, number: int, include_comments: bool = False) -> IssueDetail:
+            if include_comments:
+                full_fetches["count"] += 1
+            return self._issue
+
+    gh3 = _CountingGh(issue=issue_non_author)
+    git3 = _GitStub(default_sha="sha-new", branch=branch, dirty_status="")
+    state3 = RepoState(
+        issues={
+            1: IssueState(
+                branch=branch,
+                run_failed=True,
+                trusted_issue_body="work",
+                last_seen_issue_updated_at="2026-02-13T00:00:00Z",
+                last_seen_default_branch_sha="sha-new",
+                last_seen_allowed_issue_digest=issue_allowed_human_activity_digest(
+                    issue_author="trusted-user",
+                    allowed_logins=ALLOWED,
+                    trusted_issue_body="work",
+                    comments=[],
+                ),
+            )
+        }
+    )
+    runmod._run_one_iteration(rt=_iteration_runtime(tmp_path, gh3, git3), state=state3)
+    runmod._run_one_iteration(rt=_iteration_runtime(tmp_path, gh3, git3), state=state3)
+    assert state3.issues[1].last_seen_issue_updated_at == "2026-02-13T00:05:00Z"
+    assert state3.issues[1].run_failed is True
+    assert full_fetches["count"] == 1
