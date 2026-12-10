@@ -57,12 +57,32 @@ def test_cli_dry_run_routes_to_run_dry_run(monkeypatch) -> None:
     assert called == {"repo": "git@github.com:owner/repo.git", "json_output": True}
 
 
+def test_cli_status_routes_to_run_status(monkeypatch) -> None:
+    called: dict[str, object] = {}
+
+    def _fake_status(*, repo_ssh_url: str, json_output: bool = False) -> int:
+        called["repo"] = repo_ssh_url
+        called["json_output"] = json_output
+        return 31
+
+    monkeypatch.setattr(cli, "run_status", _fake_status)
+
+    rc = cli.main(["status", "git@github.com:owner/repo.git"])
+    assert rc == 31
+    assert called == {"repo": "git@github.com:owner/repo.git", "json_output": False}
+
+    rc_json = cli.main(["status", "git@github.com:owner/repo.git", "--json"])
+    assert rc_json == 31
+    assert called == {"repo": "git@github.com:owner/repo.git", "json_output": True}
+
+
 @pytest.mark.parametrize("shell", ["bash", "zsh"])
 def test_cli_completion_prints_script(shell: str, capsys: pytest.CaptureFixture[str]) -> None:
     rc = cli.main(["completion", shell])
     out = capsys.readouterr().out
     assert rc == 0
     assert "autocoder" in out
+    assert "status" in out
     assert "--json" in out
     assert "help:show help text" not in out
     assert 'commands="run doctor dry-run completion help"' not in out

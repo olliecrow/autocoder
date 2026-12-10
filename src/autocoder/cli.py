@@ -4,7 +4,7 @@ import argparse
 import sys
 
 from . import __version__
-from .preflight import run_doctor, run_dry_run
+from .preflight import run_doctor, run_dry_run, run_status
 from .run import run_session
 
 _REPO_HELP = "repository SSH clone URL (example: git@github.com:owner/repo.git)"
@@ -16,7 +16,7 @@ def _completion_script(shell: str) -> str:
 _autocoder_completion() {
   local cur prev words cword
   _init_completion || return
-  local commands="run doctor dry-run completion"
+  local commands="run doctor dry-run status completion"
   if [[ ${cword} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${commands}" -- "${cur}") )
     return
@@ -28,7 +28,7 @@ _autocoder_completion() {
     run)
       COMPREPLY=()
       ;;
-    doctor|dry-run)
+    doctor|dry-run|status)
       if [[ "${cur}" == -* ]]; then
         COMPREPLY=( $(compgen -W "--json" -- "${cur}") )
       else
@@ -49,6 +49,7 @@ _autocoder() {
     'run:run autocoder for one repository'
     'doctor:run non-mutating preflight checks'
     'dry-run:print planned execution order without mutating state'
+    'status:inspect local session lock, state, and worktrees without GitHub calls'
     'completion:print shell completion script'
   )
   if (( CURRENT == 2 )); then
@@ -59,7 +60,7 @@ _autocoder() {
     completion)
       _values 'shell' bash zsh
       ;;
-    doctor|dry-run)
+    doctor|dry-run|status)
       _arguments '--json[emit machine-readable JSON output]' '1:repository SSH URL:'
       ;;
     *)
@@ -80,6 +81,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "  autocoder run git@github.com:owner/repo.git\n"
             "  autocoder doctor git@github.com:owner/repo.git [--json]\n"
             "  autocoder dry-run git@github.com:owner/repo.git [--json]\n"
+            "  autocoder status git@github.com:owner/repo.git [--json]\n"
             "  autocoder completion zsh > ~/.zsh/completions/_autocoder"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -108,6 +110,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     dry_run_p.add_argument("repo_ssh_url", help=_REPO_HELP)
     dry_run_p.add_argument("--json", action="store_true", dest="json_output", help="emit machine-readable JSON output")
+    status_p = sub.add_parser(
+        "status",
+        help="show local repository status",
+        description="Inspect local session lock, owned issues, and worktrees without GitHub API calls.",
+    )
+    status_p.add_argument("repo_ssh_url", help=_REPO_HELP)
+    status_p.add_argument("--json", action="store_true", dest="json_output", help="emit machine-readable JSON output")
     completion_p = sub.add_parser(
         "completion",
         help="print shell completion script",
@@ -127,6 +136,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_doctor(repo_ssh_url=args.repo_ssh_url, json_output=args.json_output)
     if args.cmd == "dry-run":
         return run_dry_run(repo_ssh_url=args.repo_ssh_url, json_output=args.json_output)
+    if args.cmd == "status":
+        return run_status(repo_ssh_url=args.repo_ssh_url, json_output=args.json_output)
     if args.cmd == "completion":
         print(_completion_script(args.shell), end="")
         return 0

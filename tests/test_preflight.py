@@ -298,3 +298,122 @@ def test_dry_run_validates_setup_and_emits_json(tmp_path: Path, monkeypatch) -> 
     err_out = StringIO()
     assert preflight.run_dry_run(repo_ssh_url="git@github.com:owner/repo.git", json_output=True, out=err_out) == 2
     assert json.loads(err_out.getvalue())["ok"] is False
+
+
+def test_run_status_is_readonly_safe_while_locked_and_reports_worktrees_and_orphans(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import json
+
+    from autocoder.lock import acquire_session_lock
+
+    managed = tmp_path / "managed"
+    (managed / ".git").mkdir(parents=True)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    wt_root = tmp_path / "worktrees"
+    wt_owned = wt_root / "issue-3"
+    (wt_owned / ".autocoder" / "plan").mkdir(parents=True)
+    (wt_owned / ".autocoder" / "plan" / "codex-run.log").write_text("log line\n", encoding="utf-8")
+    (wt_root / "issue-99").mkdir(parents=True)
+    (wt_root / "notes").mkdir(parents=True)
+
+    (state_dir / "state.json").write_text(
+        json.dumps(
+            {
+                "issues": {
+                    "3": {
+                        "branch": "autocoder/issue-3-fix",
+                        "pr": 15,
+                        "run_failed": True,
+                        "local_changes_after_run": True,
+                        "last_notice": "run-failed",
+                        "merge_conflict_paths": ["a.py", "b.py"],
+                    },
+                    "8": {
+                        "branch": "autocoder/issue-8-missing-wt",
+                        "pr": None,
+                    },
+                }
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(preflight, "managed_clone_dir", lambda repo: managed)
+    monkeypatch.setattr(preflight, "repo_state_dir", lambda repo: state_dir)
+    monkeypatch.setattr(preflight, "worktrees_dir", lambda repo: wt_root)
+    monkeypatch.setattr(preflight, "issue_worktree_dir", lambda repo, num: wt_root / f"issue-{num}")
+
+    class _GitOnlyRunner(Runner):
+        def run(self, args, *, cwd=None, check=True, timeout_s=None, **kwargs) -> CmdResult:
+            argv = list(args)
+            assert argv[0] == "git", f"status must never call non-git commands: {argv}"
+            if argv[:2] == ["git", "status"]:
+                return CmdResult(args=argv, returncode=0, stdout=" M a.py\n", stderr="")
+            if argv[:2] == ["git", "rev-parse"] and "--git-dir" in argv:
+                return CmdResult(args=argv, returncode=0, stdout=".git\n", stderr="")
+            if argv[:2] == ["git", "rev-parse"] and "MERGE_HEAD" in argv:
+                return CmdResult(args=argv, returncode=0, stdout="abc\n", stderr="")
+            return CmdResult(args=argv, returncode=1, stdout="", stderr="")
+
+    lock = acquire_session_lock(path=state_dir / "session.lock", metadata={"repo": "owner/repo", "instance_id": "inst-1"})
+    try:
+        out_json = StringIO()
+        rc = preflight.run_status(
+            repo_ssh_url="git@github.com:owner/repo.git",
+            runner=_GitOnlyRunner(),
+            json_output=True,
+            out=out_json,
+        )
+        assert rc == 0
+        data = json.loads(out_json.getvalue())
+        assert data["ok"] is True
+        assert data["session_lock"]["active"] is True
+        assert data["session_lock"]["instance_id"] == "inst-1"
+        assert data["managed_clone_exists"] is True
+        assert data["orphaned_worktrees"] == ["issue-99"]
+        assert len(data["owned_issues"]) == 2
+
+        issue3 = data["owned_issues"][0]
+        assert issue3["issue"] == 3
+        assert issue3["branch"] == "autocoder/issue-3-fix"
+        assert issue3["pr"] == 15
+        assert issue3["run_failed"] is True
+        assert issue3["local_changes_after_run"] is True
+        assert issue3["last_notice"] == "run-failed"
+        assert issue3["merge_conflict_count"] == 2
+        assert issue3["worktree_exists"] is True
+        assert issue3["dirty"] is True
+        assert issue3["in_progress_git_op"] is True
+        assert issue3["codex_log"]["exists"] is True
+        assert issue3["codex_log"]["size_bytes"] == len("log line\n")
+        assert isinstance(issue3["codex_log"]["mtime_epoch"], int)
+
+        issue8 = data["owned_issues"][1]
+        assert issue8["issue"] == 8
+        assert issue8["worktree_exists"] is False
+        assert issue8["dirty"] is None
+        assert issue8["codex_log"]["exists"] is False
+
+        out_text = StringIO()
+        rc_text = preflight.run_status(
+            repo_ssh_url="git@github.com:owner/repo.git",
+            runner=_GitOnlyRunner(),
+            json_output=False,
+            out=out_text,
+        )
+        assert rc_text == 0
+        rendered = out_text.getvalue()
+        assert "autocoder status" in rendered
+        assert "session lock: active" in rendered
+        assert "- issue-99" in rendered
+    finally:
+        lock.release()
+
+    # Invalid URL returns exit 2.
+    bad_out = StringIO()
+    assert preflight.run_status(repo_ssh_url="not-an-ssh-url", json_output=True, out=bad_out) == 2
+    assert json.loads(bad_out.getvalue())["ok"] is False

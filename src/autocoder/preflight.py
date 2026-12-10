@@ -6,19 +6,24 @@ import re
 import shutil
 import sys
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 
-from ._runner import CommandTimeout, Runner, SubprocessRunner
+from ._runner import CommandError, CommandTimeout, Runner, SubprocessRunner
 from .codex import _read_timeout_s
 from .config import load_config
+from .git import GitClient
+from .lock import inspect_session_lock
 from .log import read_log_level
 from .paths import (
     global_config_path,
     instance_id_path,
+    issue_worktree_dir,
     managed_clone_dir,
     repo_config_path,
     repo_state_dir,
+    worktrees_dir,
 )
 from .repo import RepoSpec, parse_repo_ssh_url, remote_matches_repo
 from .security import redact_for_repo
@@ -535,4 +540,164 @@ def run_dry_run(
     return 0
 
 
-__all__ = ["run_doctor", "run_dry_run", "CheckResult"]
+_ORPHAN_WORKTREE_RE = re.compile(r"^issue-([1-9][0-9]*)$")
+
+
+def run_status(
+    *,
+    repo_ssh_url: str,
+    runner: Runner | None = None,
+    json_output: bool = False,
+    out: TextIO = sys.stdout,
+) -> int:
+    managed_dir: Path | None = None
+    try:
+        repo = parse_repo_ssh_url(repo_ssh_url)
+        managed_dir = managed_clone_dir(repo)
+        state_dir = repo_state_dir(repo)
+        state_path = state_dir / "state.json"
+        lock_path = state_dir / "session.lock"
+        state = load_repo_state(state_path)
+        lock_status = inspect_session_lock(path=lock_path)
+    except (ValueError, OSError) as exc:
+        msg = _sanitize_doctor_text(str(exc), managed_dir=managed_dir)
+        if json_output:
+            print(json.dumps({"ok": False, "error": msg}, indent=2, sort_keys=True), file=out)
+        else:
+            print(f"autocoder status error: {msg}", file=out)
+        return 2
+
+    rt = runner or SubprocessRunner()
+    git = GitClient(runner=rt)
+    clone_exists = (managed_dir / ".git").exists()
+
+    owned_issues: list[dict[str, object]] = []
+    for issue_number, issue_state in sorted(state.issues.items()):
+        wt_dir = issue_worktree_dir(repo, issue_number)
+        wt_exists = wt_dir.is_dir() and not wt_dir.is_symlink()
+        dirty: bool | None = None
+        in_progress_git_op: bool | None = None
+        if wt_exists:
+            try:
+                dirty = bool(git.status_porcelain(cwd=wt_dir).strip())
+                in_progress_git_op = git.has_in_progress_operation(cwd=wt_dir)
+            except (CommandError, CommandTimeout, OSError):
+                dirty = None
+                in_progress_git_op = None
+
+        codex_log: dict[str, object] = {
+            "exists": False,
+            "size_bytes": None,
+            "mtime_epoch": None,
+            "mtime_utc": None,
+        }
+        if wt_exists:
+            log_path = wt_dir / ".autocoder" / "plan" / "codex-run.log"
+            if log_path.is_file() and not log_path.is_symlink():
+                try:
+                    st = log_path.stat()
+                    codex_log = {
+                        "exists": True,
+                        "size_bytes": st.st_size,
+                        "mtime_epoch": int(st.st_mtime),
+                        "mtime_utc": datetime.fromtimestamp(st.st_mtime, tz=UTC).isoformat(timespec="seconds"),
+                    }
+                except OSError:
+                    pass
+
+        owned_issues.append(
+            {
+                "issue": issue_number,
+                "branch": issue_state.branch,
+                "pr": issue_state.pr,
+                "run_failed": issue_state.run_failed,
+                "local_changes_after_run": issue_state.local_changes_after_run,
+                "last_notice": issue_state.last_notice,
+                "merge_conflict_count": len(issue_state.merge_conflict_paths),
+                "worktree_exists": wt_exists,
+                "dirty": dirty,
+                "in_progress_git_op": in_progress_git_op,
+                "codex_log": codex_log,
+            }
+        )
+
+    orphaned_worktrees: list[str] = []
+    wt_root = worktrees_dir(repo)
+    if wt_root.is_dir() and not wt_root.is_symlink():
+        for entry in sorted(wt_root.iterdir(), key=lambda p: p.name):
+            match = _ORPHAN_WORKTREE_RE.fullmatch(entry.name)
+            if not match:
+                continue
+            issue_num = int(match.group(1))
+            if issue_num not in state.issues:
+                orphaned_worktrees.append(entry.name)
+
+    lock_payload = {
+        "exists": lock_status.exists,
+        "active": lock_status.active,
+        "pid": lock_status.pid,
+        "instance_id": lock_status.instance_id,
+        "created_at_epoch": lock_status.created_at_epoch,
+        "repo": lock_status.repo,
+    }
+
+    if json_output:
+        payload = {
+            "ok": True,
+            "repo": repo.full_name,
+            "repo_ssh_url": repo.ssh_url,
+            "session_lock": lock_payload,
+            "managed_clone_exists": clone_exists,
+            "owned_issues": owned_issues,
+            "orphaned_worktrees": orphaned_worktrees,
+        }
+        print(json.dumps(payload, indent=2, sort_keys=True), file=out)
+        return 0
+
+    print("autocoder status", file=out)
+    print(f"repo: {repo.full_name}", file=out)
+    print(f"repo ssh url: {repo.ssh_url}", file=out)
+    if lock_status.active:
+        lock_desc = f"active (pid={lock_status.pid})" if lock_status.pid is not None else "active"
+    elif lock_status.exists:
+        lock_desc = "inactive (stale lock file)"
+    else:
+        lock_desc = "inactive"
+    print(f"session lock: {lock_desc}", file=out)
+    print(f"managed clone: {'present' if clone_exists else 'missing'}", file=out)
+    print(file=out)
+
+    print(f"owned issues ({len(owned_issues)}):", file=out)
+    if owned_issues:
+        for item in owned_issues:
+            pr_text = f"#{item['pr']}" if item["pr"] is not None else "(none)"
+            log_info = item["codex_log"]
+            assert isinstance(log_info, dict)
+            log_text = (
+                f"{log_info['size_bytes']}B @ {log_info['mtime_utc']}"
+                if log_info["exists"]
+                else "missing"
+            )
+            print(
+                f"- #{item['issue']}: branch={item['branch'] or '(none)'} pr={pr_text} "
+                f"run_failed={item['run_failed']} local_changes_after_run={item['local_changes_after_run']} "
+                f"last_notice={item['last_notice'] or '(none)'} merge_conflicts={item['merge_conflict_count']} "
+                f"worktree={'present' if item['worktree_exists'] else 'missing'} "
+                f"dirty={item['dirty']} in_progress_git_op={item['in_progress_git_op']} "
+                f"codex_log={log_text}",
+                file=out,
+            )
+    else:
+        print("- (none)", file=out)
+
+    print(file=out)
+    print(f"orphaned worktrees ({len(orphaned_worktrees)}):", file=out)
+    if orphaned_worktrees:
+        for name in orphaned_worktrees:
+            print(f"- {name}", file=out)
+    else:
+        print("- (none)", file=out)
+    return 0
+
+
+__all__ = ["run_doctor", "run_dry_run", "run_status", "CheckResult"]
