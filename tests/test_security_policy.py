@@ -396,3 +396,98 @@ def test_merge_added_line_is_scanned(repo):
     _git(repo, "commit", "-qm", "resolve")
     tip = _git(repo, "rev-parse", "HEAD").strip()
     assert check_range(repo, script, base, tip).returncode != 0
+
+
+def test_push_range_handles_crlf_without_bypass(repo):
+    script = setup_scripts(repo)
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    fake_secret = "".join(("abc123", "456789XYZ"))
+    (repo / "crlf.txt").write_bytes(f"token = {fake_secret}\r\n".encode("ascii"))
+    _git(repo, "add", "crlf.txt")
+    _git(repo, "commit", "-qm", "crlf change")
+    tip = _git(repo, "rev-parse", "HEAD").strip()
+    result = check_range(repo, script, base, tip)
+    assert result.returncode != 0
+
+
+def test_push_range_requires_to_flag_when_args_supplied(repo):
+    script = setup_scripts(repo)
+    head = _git(repo, "rev-parse", "HEAD").strip()
+    result = subprocess.run(
+        ["bash", str(script), "--from", head],
+        cwd=repo,
+        capture_output=True,
+    )
+    assert result.returncode == 2
+
+
+def test_push_range_handles_sha256_zero_oids(repo):
+    script = setup_scripts(repo)
+    tip = commit_bad_ancestor(repo)
+    zero64 = "0" * 64
+    assert check_range(repo, script, tip, zero64).returncode == 0
+    assert check_range(repo, script, zero64, tip).returncode != 0
+
+
+def test_sensitive_text_scans_filename_with_equals(tmp_path):
+    clean = tmp_path / "env=clean.txt"
+    clean.write_text("safe text\n", encoding="utf-8")
+    assert scan(clean).returncode == 0
+
+    bad = tmp_path / "env=bad.txt"
+    bad.write_text("/home/" + "someone/project\n", encoding="utf-8")
+    result = scan(bad)
+    assert result.returncode == 1
+    assert "rule=local-path" in result.stderr.decode()
+
+
+_B64 = "A1b2C3d4E5f6G7h8I9j0"
+_PROVIDER_AND_PEM_MESSAGES = {
+    "aws-sts": "ASIA" + "A1B2C3D4E5F6G7H8",
+    "slack-token": "xoxb-" + _B64,
+    "google": "AIza" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r",
+    "gitlab": "glpat-" + _B64,
+    "stripe-sk": "sk_" + "live_" + _B64 + "x",
+    "stripe-rk": "rk_" + "live_" + _B64 + "x",
+    "npm": "npm_" + _B64 + "K1l2M3n4O5p6Q7r8",
+    "pypi": "pypi-" + "AgEIcHlwaS5vcmc" + _B64 * 3,
+    "huggingface": "hf_" + _B64 + "K1l2M3n4O5",
+    "slack-webhook": "https://hooks.slack.com/services/" + "T0123ABCD/B0123ABCD/" + _B64,
+    "pem-rsa": "-----BEGIN " + "RSA PRIVATE KEY-----",
+    "pem-pgp": "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----",
+    "pem-ssh2": "---- BEGIN SSH2 ENCRYPTED " + "PRIVATE KEY ----",
+}
+
+
+@pytest.mark.parametrize("kind", sorted(_PROVIDER_AND_PEM_MESSAGES))
+def test_push_range_blocks_provider_tokens_and_pem_in_commit_messages(repo, kind):
+    script = setup_scripts(repo)
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    payload = _PROVIDER_AND_PEM_MESSAGES[kind]
+    _git(repo, "commit", "--allow-empty", "-qm", f"notes: {payload}")
+    tip = _git(repo, "rev-parse", "HEAD").strip()
+    result = check_range(repo, script, base, tip)
+    assert result.returncode != 0
+    err = result.stderr.decode()
+    assert "rule=known-token" in err
+    assert payload not in err
+
+
+def test_windows_and_macos_path_placeholders_aligned(tmp_path):
+    target = tmp_path / "input.txt"
+    target.write_text("C:" + "/Users/" + "USERNAME/project\n/Users/" + "USERNAME/project\n", encoding="utf-8")
+    assert scan(target).returncode == 0
+    scanner = shutil.which("gitleaks")
+    if scanner is not None:
+        result = subprocess.run(
+            [scanner, "dir", "--redact", "--no-banner", "--config", str(ROOT / ".gitleaks.toml"), str(target)],
+            capture_output=True,
+        )
+        assert result.returncode == 0
+
+
+def test_security_policy_workflow_isolates_gitleaks_in_runner_temp():
+    workflow = (ROOT / ".github/workflows/security-policy.yml").read_text(encoding="utf-8")
+    assert 'mktemp -d "${RUNNER_TEMP}/gitleaks.XXXXXX"' in workflow
+    assert 'tar -xzf "${work_dir}/${archive}" -C "${work_dir}"' in workflow
+    assert workflow.count("trap 'rm ") >= 3

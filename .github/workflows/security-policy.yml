@@ -32,10 +32,12 @@ jobs:
           version="8.30.1"
           archive="gitleaks_${version}_linux_x64.tar.gz"
           base_url="https://github.com/gitleaks/gitleaks/releases/download/v${version}"
-          curl -sSfL -o "${archive}" "${base_url}/${archive}"
-          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  ${archive}" | sha256sum -c -
-          tar -xzf "${archive}"
-          install -m 0755 gitleaks "$RUNNER_TEMP/gitleaks"
+          work_dir="$(mktemp -d "${RUNNER_TEMP}/gitleaks.XXXXXX")"
+          trap 'rm -rf -- "${work_dir}"' EXIT
+          curl -sSfL -o "${work_dir}/${archive}" "${base_url}/${archive}"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  ${work_dir}/${archive}" | sha256sum -c -
+          tar -xzf "${work_dir}/${archive}" -C "${work_dir}"
+          install -m 0755 "${work_dir}/gitleaks" "$RUNNER_TEMP/gitleaks"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
       - name: Scan pushed/PR commit range with gitleaks
@@ -51,6 +53,7 @@ jobs:
           tmp_ok="$(mktemp)"
           tmp_bad="$(mktemp)"
           tmp_source="$(mktemp)"
+          trap 'rm -f -- "${tmp_ok}" "${tmp_bad}" "${tmp_source}"' EXIT
           printf 'docs: keep /Users/YOU as placeholder only\n' > "${tmp_ok}"
           printf 'fix: %s=%s\n' "token" "abc123456789XYZ" > "${tmp_bad}"
           printf 'token = _github_auth_token(runtime=runtime)\n' > "${tmp_source}"
@@ -69,5 +72,6 @@ jobs:
         run: |
           set -euo pipefail
           temp_file="$(mktemp)"
+          trap 'rm -f -- "${temp_file}"' EXIT
           printf '%s\n\n%s\n' "${PR_TITLE}" "${PR_BODY}" > "${temp_file}"
           bash scripts/security/check-sensitive-text.sh --context=pr-metadata "${temp_file}"

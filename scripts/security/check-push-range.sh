@@ -14,7 +14,7 @@ text. With no flags, reads the range that pre-commit sets for pre-push hooks.
 EOF
 }
 
-zero_ref="0000000000000000000000000000000000000000"
+zero_ref_regex='^(0{40}|0{64})$'
 object_id_regex='^([0-9a-f]{40}|[0-9a-f]{64})$'
 local_ref_regex='^(HEAD|refs/[A-Za-z0-9._/+-]+)$'
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -55,6 +55,10 @@ else
         ;;
     esac
   done
+  if [[ -z "$to_ref" ]]; then
+    usage
+    exit 2
+  fi
 fi
 
 [[ -n "$to_ref" ]] || exit 0
@@ -64,9 +68,9 @@ if [[ -n "$from_ref" ]]; then
 fi
 
 # An all-zero target means the push deletes a ref. Nothing new is sent.
-[[ "$to_ref" == "$zero_ref" ]] && exit 0
+[[ "$to_ref" =~ $zero_ref_regex ]] && exit 0
 
-if [[ -z "$from_ref" || "$from_ref" == "$zero_ref" ]]; then
+if [[ -z "$from_ref" || "$from_ref" =~ $zero_ref_regex ]]; then
   commit_list="$(git rev-list "$to_ref")" ||
     die "unable to list commits for the push range"
 else
@@ -94,7 +98,7 @@ printf '%s\n' "$commit_list" |
 printf '%s\n' "$commit_list" |
   git log --stdin --no-walk=unsorted -m --first-parent --format= --patch \
     --text --no-color --unified=0 --no-ext-diff --no-textconv |
-  LC_ALL=C tr -d '\000' | LC_ALL=C tr -c '\11\12\40-\176' '?' |
+  LC_ALL=C tr -d '\000\015' | LC_ALL=C tr -c '\11\12\40-\176' '?' |
   awk '/^diff / { in_hunk = 0; next } /^@@ / { in_hunk = 1; next } in_hunk && /^\+/ { sub(/^\+/, ""); print }' \
     >"${added_lines_file}"
 

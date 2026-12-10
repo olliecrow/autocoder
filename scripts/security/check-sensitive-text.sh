@@ -12,10 +12,10 @@ if [[ "$#" -lt 1 ]]; then
   exit 2
 fi
 
-local_path_regex='(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|[A-Za-z]:\\+Users\\+[A-Za-z0-9._-]+)'
-allowed_path_placeholder_regex='(/Users/(YOU|USER|username)|/home/(user|USER|username)|[A-Za-z]:\\+Users\\+(YOU|USER|USERNAME|username))'
+local_path_regex='([A-Za-z]:[\\/]+Users[\\/]+[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+)'
+allowed_path_placeholder_regex='([A-Za-z]:[\\/]+Users[\\/]+(YOU|USER|USERNAME|username)|/Users/(YOU|USER|USERNAME|username)|/home/(user|USER|username))'
 secret_assignment_regex='([Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt])[[:space:]]*[:=][[:space:]]*(["'"'"'][A-Za-z0-9_./+=-]{12,}["'"'"']|[A-Za-z0-9_./+=-]{12,})([[:space:]#;,}]|$)'
-known_token_regex='(^|[^A-Za-z0-9_-])((ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-ant-oat01-[A-Za-z0-9_-]{20,}|sk-ant-api03-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})'
+known_token_regex='(^|[^A-Za-z0-9_-])((ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(AKIA|ASIA)[0-9A-Z]{16}|sk-ant-oat01-[A-Za-z0-9_-]{20,}|sk-ant-api03-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{35}|glpat-[0-9A-Za-z_-]{20,}|(sk|rk)_live_[0-9A-Za-z]{20,}|npm_[A-Za-z0-9]{36}|pypi-AgEIcHlwaS5vcmc[0-9A-Za-z_-]{50,}|hf_[A-Za-z0-9]{30,}|https://hooks\.slack\.com/services/T[A-Za-z0-9_]+/B[A-Za-z0-9_]+/[A-Za-z0-9_]+|-----[[:space:]]*BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?[[:space:]]*-----|----[[:space:]]*BEGIN SSH2 ENCRYPTED PRIVATE KEY[[:space:]]*----)'
 
 # Print the line numbers that match an extended regex. Exit non-zero if
 # grep itself fails, so a broken scan never reads as a clean one.
@@ -50,7 +50,7 @@ search_disallowed_path_line_numbers() {
         }
         rest = substr(rest, RSTART + RLENGTH)
       }
-    }' "$file_path"
+    }' < "$file_path"
 }
 
 display_name() {

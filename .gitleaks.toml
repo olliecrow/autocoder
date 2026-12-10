@@ -16,7 +16,7 @@ tags = ["policy", "privacy"]
 description = "Allow explicit placeholder examples used in policy/docs."
 regexTarget = "secret"
 regexes = [
-  '''^(?:home/(?:user|USER|username)|Users/(?:YOU|USER|username))$'''
+  '''^(?:home/(?:user|USER|username)|Users/(?:YOU|USER|USERNAME|username))$'''
 ]
 
 # Windows paths have no leading slash to drop. One capture keeps secretGroup = 1.

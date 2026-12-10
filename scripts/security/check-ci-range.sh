@@ -42,7 +42,7 @@ fi
 # commits. Require a non-zero count only if some commit in the range adds lines.
 if ! grep -qE '[1-9][0-9]* commits? scanned' "$log_file"; then
   has_additions="$(git log --text --no-ext-diff --no-textconv --diff-merges=first-parent \
-    --format= --patch "$range" | awk '
+    --format= --patch "$range" | LC_ALL=C tr -d '\000' | awk '
       /^diff --git / { in_hunk=0 }
       /^@@ / { in_hunk=1; next }
       in_hunk && /^\+/ { found=1 }
