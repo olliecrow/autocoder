@@ -44,7 +44,7 @@ from .security import (
     redact_for_repo,
 )
 from .skills import LocalSkill, discover_local_skills, render_skills_for_prompt
-from .state import IssueState, RepoState, load_repo_state, save_repo_state
+from .state import IssueState, RepoState, load_repo_state, save_repo_state, write_text_atomic
 
 _POLL_SECONDS = 60
 _ATTACHMENT_TOTAL_CAP_BYTES = 200 * 1024 * 1024
@@ -604,7 +604,7 @@ def _sync_issue_author_attachments(
         "skip_reasons": dict(skip_reasons),
     }
     _reject_symlink(manifest_path, label=".autocoder/artifacts/attachments-manifest.json")
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    write_text_atomic(manifest_path, json.dumps(manifest, indent=2, sort_keys=True) + "\n", mode=0o600)
     _log(
         "attachment sync complete",
         issue=issue.number,
@@ -1180,7 +1180,7 @@ def _prepare_trusted_thread_context(
     artifacts_dir = _ensure_worktree_autocoder_dir(worktree_dir=worktree_dir, subdir="artifacts")
     out_path = artifacts_dir / "trusted-thread-context.json"
     _reject_symlink(out_path, label=".autocoder/artifacts/trusted-thread-context.json")
-    out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=True, sort_keys=True) + "\n", encoding="utf-8")
+    write_text_atomic(out_path, json.dumps(payload, indent=2, ensure_ascii=True, sort_keys=True) + "\n", mode=0o600)
     return out_path
 
 
@@ -1321,7 +1321,7 @@ def _maybe_run_codex(
     _reject_symlink(prompt_path, label=".autocoder/plan/codex-prompt.txt")
     _reject_symlink(schema_path, label=".autocoder/plan/codex-output-schema.json")
     _reject_symlink(output_path, label=".autocoder/plan/codex-last-message.json")
-    prompt_path.write_text(prompt, encoding="utf-8")
+    write_text_atomic(prompt_path, prompt, mode=0o600)
 
     pr_number = pr.number if pr is not None else None
     _log(

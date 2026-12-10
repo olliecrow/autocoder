@@ -149,12 +149,8 @@ def load_repo_state(path: Path) -> RepoState:
     return RepoState(issues=issues)
 
 
-def save_repo_state(path: Path, state: RepoState) -> None:
+def write_text_atomic(path: Path, text: str, *, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = {
-        "issues": {str(k): asdict(v) for k, v in sorted(state.issues.items(), key=lambda it: it[0])},
-    }
-    serialized = json.dumps(data, indent=2, sort_keys=True) + "\n"
     temp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -166,10 +162,20 @@ def save_repo_state(path: Path, state: RepoState) -> None:
             delete=False,
         ) as temp_file:
             temp_path = Path(temp_file.name)
-            temp_file.write(serialized)
+            os.fchmod(temp_file.fileno(), mode)
+            temp_file.write(text)
             temp_file.flush()
             os.fsync(temp_file.fileno())
         temp_path.replace(path)
+        temp_path = None
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
+
+
+def save_repo_state(path: Path, state: RepoState) -> None:
+    data = {
+        "issues": {str(k): asdict(v) for k, v in sorted(state.issues.items(), key=lambda it: it[0])},
+    }
+    serialized = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    write_text_atomic(path, serialized, mode=0o600)

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+import stat
 from pathlib import Path
 
 import pytest
 
-from autocoder.state import IssueState, RepoState, load_repo_state, save_repo_state
+from autocoder.state import IssueState, RepoState, load_repo_state, save_repo_state, write_text_atomic
 
 
 def test_state_roundtrip(tmp_path: Path) -> None:
@@ -94,3 +95,14 @@ def test_state_save_failure_preserves_previous_file(tmp_path: Path, monkeypatch)
 
     assert path.read_text(encoding="utf-8") == '{"issues": {}}\n'
     assert list(tmp_path.glob(".state.json.*.tmp")) == []
+
+
+def test_write_text_atomic_and_save_repo_state_use_0600_mode(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    save_repo_state(state_path, RepoState())
+    assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
+
+    artifact = tmp_path / "artifact.txt"
+    write_text_atomic(artifact, "hello\n", mode=0o600)
+    assert artifact.read_text(encoding="utf-8") == "hello\n"
+    assert stat.S_IMODE(artifact.stat().st_mode) == 0o600

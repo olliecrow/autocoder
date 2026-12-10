@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ._runner import Runner
+from .state import write_text_atomic
 
 _CODEX_MODEL = "gpt-5.6-sol"
 _CODEX_REASONING_EFFORT = "high"
@@ -82,7 +83,13 @@ class CodexClient:
         output_path: Path,
     ) -> CodexOutput:
         schema_path.parent.mkdir(parents=True, exist_ok=True)
-        schema_path.write_text(json.dumps(_OUTPUT_SCHEMA, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        if schema_path.is_symlink():
+            raise RuntimeError("refusing to use symlinked schema path")
+        write_text_atomic(
+            schema_path,
+            json.dumps(_OUTPUT_SCHEMA, indent=2, sort_keys=True) + "\n",
+            mode=0o600,
+        )
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.unlink(missing_ok=True)

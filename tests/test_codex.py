@@ -65,6 +65,7 @@ def test_run_exec_pins_model_reasoning_and_safe_sandbox(tmp_path: Path) -> None:
 
     assert out.decision == "ready"
     assert out.tests_ran == ("uv run pytest -q",)
+    assert schema_path.stat().st_mode & 0o777 == 0o600
     assert len(runner.calls) == 1
 
     argv, cwd, input_text, timeout_s, check = runner.calls[0]

@@ -169,6 +169,7 @@ def test_maybe_run_codex_skips_pr_create_when_branch_matches_default(tmp_path: P
         trigger_reasons=("default_branch_advanced",),
     )
 
+    assert (plan_dir / "codex-prompt.txt").stat().st_mode & 0o777 == 0o600
     assert gh.created_pr_calls == 0
     if conflicted:
         assert not git.pushed
@@ -443,6 +444,7 @@ def test_sync_issue_author_attachments_downloads_once_and_reuses_manifest(tmp_pa
 
     manifest_path = worktree / ".autocoder" / "artifacts" / "attachments-manifest.json"
     manifest = manifest_path.read_text(encoding="utf-8")
+    assert manifest_path.stat().st_mode & 0o777 == 0o600
     assert "https://example.com/body.png" in manifest
 
 
@@ -907,6 +909,7 @@ def test_prepare_trusted_thread_context_filters_to_issue_author_non_bot_content(
         trusted_issue_body="captured initial body",
     )
     payload = json.loads(out_path.read_text(encoding="utf-8"))
+    assert out_path.stat().st_mode & 0o777 == 0o600
 
     assert payload["issue_author"] == "trusted-user"
     assert payload["issue"]["initial_body"] == "captured initial body"
