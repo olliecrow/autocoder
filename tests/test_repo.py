@@ -37,11 +37,24 @@ def test_parse_repo_ssh_url_ssh_scheme() -> None:
         "git@github.com:owner/..git",
         "git@github.com:owner name/repo.git",
         "git@evil.example:owner/repo.git",
+        "--upload-pack=id@github.com:owner/repo.git",
+        "ssh://--upload-pack=id@github.com/owner/repo.git",
+        "-git@github.com:owner/repo.git",
+        "git user@github.com:owner/repo.git",
     ],
 )
 def test_parse_repo_ssh_url_rejects(bad: str) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as exc_info:
         parse_repo_ssh_url(bad)
+    msg = str(exc_info.value)
+    assert "git@github.com:owner/repo.git" in msg
+    assert "ssh://git@github.com/owner/repo.git" in msg
+
+
+def test_remote_matches_repo_rejects_option_like_ssh_user() -> None:
+    r = parse_repo_ssh_url("git@github.com:owner/repo.git")
+    assert not remote_matches_repo(r, "--upload-pack=id@github.com:owner/repo.git")
+    assert not remote_matches_repo(r, "ssh://--upload-pack=id@github.com/owner/repo.git")
 
 
 def test_slugify() -> None:

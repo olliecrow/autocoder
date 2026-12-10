@@ -41,8 +41,8 @@ def test_run_doctor_passes_with_healthy_checks(monkeypatch) -> None:
             ("codex", "login", "status"): CmdResult(
                 args=["codex", "login", "status"], returncode=0, stdout="ok\n", stderr=""
             ),
-            ("git", "ls-remote", "--heads", repo_url): CmdResult(
-                args=["git", "ls-remote", "--heads", repo_url],
+            ("git", "ls-remote", "--heads", "--", repo_url): CmdResult(
+                args=["git", "ls-remote", "--heads", "--", repo_url],
                 returncode=0,
                 stdout="abc123\trefs/heads/main\n",
                 stderr="",

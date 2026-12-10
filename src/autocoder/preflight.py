@@ -118,7 +118,7 @@ def _doctor_checks(*, repo: RepoSpec, runner: Runner) -> list[CheckResult]:
         _run_command_check(
             runner=runner,
             name="remote repository reachable",
-            argv=["git", "ls-remote", "--heads", repo.ssh_url],
+            argv=["git", "ls-remote", "--heads", "--", repo.ssh_url],
             timeout_s=30.0,
             pass_detail=repo.ssh_url,
         )

@@ -811,7 +811,61 @@ def test_push_refspec_is_explicit(tmp_path):
     calls = []
     runner = SimpleNamespace(run=lambda args, **kwargs: calls.append(args) or SimpleNamespace(stdout=''))
     GitClient(runner=runner).push(cwd=tmp_path, branch='autocoder/issue-1-test')
-    assert calls == [['git', 'push', '-u', 'origin', 'HEAD:refs/heads/autocoder/issue-1-test']]
+    assert calls == [['git', 'push', '-u', '--', 'origin', 'HEAD:refs/heads/autocoder/issue-1-test']]
+
+
+def test_git_client_uses_option_delimiters(tmp_path):
+    from autocoder.git import GitClient
+
+    calls = []
+
+    def _run(args, **kwargs):
+        calls.append(args)
+        rc = 1 if args[:2] == ['git', 'show-ref'] else 0
+        return SimpleNamespace(stdout='abc123\n', returncode=rc)
+
+    git = GitClient(runner=SimpleNamespace(run=_run))
+    git.clone(repo_url='git@github.com:owner/repo.git', dest=tmp_path / 'clone')
+    git.remote_set_url(cwd=tmp_path, name='origin', url='git@github.com:owner/repo.git')
+    git.rev_parse(cwd=tmp_path, rev='HEAD')
+    git.worktree_add(repo_dir=tmp_path, worktree_path=tmp_path / 'wt', branch='autocoder/issue-1-a', base_ref='origin/main')
+    git.worktree_remove(repo_dir=tmp_path, worktree_path=tmp_path / 'wt')
+    git.delete_local_branch(cwd=tmp_path, branch='autocoder/issue-1-a')
+    git.delete_remote_branch(cwd=tmp_path, branch='autocoder/issue-1-a')
+    git.is_ancestor(cwd=tmp_path, ancestor='origin/main', descendant='refs/heads/autocoder/issue-1-a')
+
+    assert ['git', 'clone', '--', 'git@github.com:owner/repo.git', str(tmp_path / 'clone')] in calls
+    assert ['git', 'remote', 'set-url', '--', 'origin', 'git@github.com:owner/repo.git'] in calls
+    assert ['git', 'rev-parse', '--verify', '--end-of-options', 'HEAD'] in calls
+    assert ['git', 'worktree', 'add', '-b', 'autocoder/issue-1-a', '--', str(tmp_path / 'wt'), 'origin/main'] in calls
+    assert ['git', 'worktree', 'remove', '--force', '--', str(tmp_path / 'wt')] in calls
+    assert ['git', 'branch', '-D', '--', 'autocoder/issue-1-a'] in calls
+    assert ['git', 'push', '--delete', '--', 'origin', 'autocoder/issue-1-a'] in calls
+    assert ['git', 'merge-base', '--is-ancestor', '--', 'origin/main', 'refs/heads/autocoder/issue-1-a'] in calls
+
+
+def test_leading_dash_pr_branch_rejected_in_adoption_and_push(tmp_path):
+    from autocoder.run import _expected_push_branch, _pr_adoption_problem
+
+    rt = SimpleNamespace(
+        cfg=SimpleNamespace(allowed_github_logins=('trusted-user',)),
+        gh_login='operator',
+        default_branch='main',
+        git=SimpleNamespace(current_branch=lambda **kwargs: '-bad-branch'),
+    )
+    state = IssueState(branch='-bad-branch')
+    issue = SimpleNamespace(number=1, author='trusted-user')
+    for bad_branch in ('-bad-branch', '--upload-pack=id', ''):
+        pr = PullRequestDetail(
+            7, 't', 'https://example.test/pr/7', 'OPEN', 'now',
+            'trusted-user', bad_branch, 'main', False, None, 'Fixes #1', (), (),
+        )
+        assert _pr_adoption_problem(
+            pr, rt=rt, issue_state=state, issue_number=1, issue_author='trusted-user'
+        ) == 'untrusted'
+        rt.git.current_branch = lambda b=bad_branch, **kwargs: b
+        with pytest.raises(RuntimeError, match='unexpected'):
+            _expected_push_branch(rt=rt, issue_state=state, issue=issue, pr=pr, worktree_dir=tmp_path)
 
 
 def test_wrong_branch_is_rejected_before_push(tmp_path):

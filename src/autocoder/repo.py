@@ -16,8 +16,9 @@ class RepoSpec:
         return f"{self.owner}/{self.name}"
 
 
-_SSH_SCPLIKE_RE = re.compile(r"^(?P<user>[^@]+)@(?P<host>[^:]+):(?P<path>.+)$")
-_SSH_URL_RE = re.compile(r"^ssh://(?P<user>[^@]+)@(?P<host>[^/]+)/(?P<path>.+)$")
+_SSH_USER_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+_SSH_SCPLIKE_RE = re.compile(rf"^(?P<user>{_SSH_USER_PATTERN})@(?P<host>[^:]+):(?P<path>.+)$")
+_SSH_URL_RE = re.compile(rf"^ssh://(?P<user>{_SSH_USER_PATTERN})@(?P<host>[^/]+)/(?P<path>.+)$")
 _HTTPS_URL_RE = re.compile(r"^https?://(?P<host>[^/]+)/(?P<path>.+)$")
 _GITHUB_HOST = "github.com"
 _GITHUB_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
@@ -56,7 +57,10 @@ def parse_repo_ssh_url(repo_ssh_url: str) -> RepoSpec:
             break
         return RepoSpec(host=host, owner=owner, name=name, ssh_url=repo_ssh_url.strip())
 
-    raise ValueError(f"unsupported repo SSH URL format: {repo_ssh_url!r}")
+    raise ValueError(
+        f"unsupported repo SSH URL format: {repo_ssh_url!r}; "
+        "expected git@github.com:owner/repo.git or ssh://git@github.com/owner/repo.git"
+    )
 
 
 def remote_matches_repo(repo: RepoSpec, remote_url: str) -> bool:

@@ -49,24 +49,24 @@ class GitClient:
 
     def clone(self, *, repo_url: str, dest: Path) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        self._runner.run(["git", "clone", repo_url, str(dest)], check=True)
+        self._runner.run(["git", "clone", "--", repo_url, str(dest)], check=True)
 
     def fetch(self, *, cwd: Path) -> None:
         self._git(["fetch", "--prune", "origin"], cwd=cwd)
 
     def remote_set_url(self, *, cwd: Path, name: str, url: str) -> None:
-        self._git(["remote", "set-url", name, url], cwd=cwd)
+        self._git(["remote", "set-url", "--", name, url], cwd=cwd)
 
     def remote_get_url(self, *, cwd: Path, name: str) -> str:
-        out = self._git(["remote", "get-url", name], cwd=cwd)
+        out = self._git(["remote", "get-url", "--", name], cwd=cwd)
         return out.strip()
 
     def rev_parse(self, *, cwd: Path, rev: str) -> str:
-        return self._git(["rev-parse", rev], cwd=cwd).strip()
+        return self._git(["rev-parse", "--verify", "--end-of-options", rev], cwd=cwd).strip()
 
     def branch_exists(self, *, cwd: Path, branch: str) -> bool:
         res = self._runner.run(
-            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+            ["git", "show-ref", "--verify", "--quiet", "--", f"refs/heads/{branch}"],
             cwd=cwd,
             check=False,
         )
@@ -74,7 +74,7 @@ class GitClient:
 
     def remote_branch_exists(self, *, cwd: Path, remote: str, branch: str) -> bool:
         res = self._runner.run(
-            ["git", "show-ref", "--verify", "--quiet", f"refs/remotes/{remote}/{branch}"],
+            ["git", "show-ref", "--verify", "--quiet", "--", f"refs/remotes/{remote}/{branch}"],
             cwd=cwd,
             check=False,
         )
@@ -90,27 +90,27 @@ class GitClient:
     ) -> GitWorktree:
         worktree_path.parent.mkdir(parents=True, exist_ok=True)
         if self.branch_exists(cwd=repo_dir, branch=branch):
-            self._git(["worktree", "add", str(worktree_path), branch], cwd=repo_dir)
+            self._git(["worktree", "add", "--", str(worktree_path), branch], cwd=repo_dir)
         else:
             # If a remote branch already exists (resume case), base the new local branch on it.
             start_ref = base_ref
             if self.remote_branch_exists(cwd=repo_dir, remote="origin", branch=branch):
                 start_ref = f"origin/{branch}"
-            self._git(["worktree", "add", "-b", branch, str(worktree_path), start_ref], cwd=repo_dir)
+            self._git(["worktree", "add", "-b", branch, "--", str(worktree_path), start_ref], cwd=repo_dir)
         return GitWorktree(path=worktree_path, branch=branch)
 
     def worktree_remove(self, *, repo_dir: Path, worktree_path: Path) -> None:
         # `git worktree remove` expects the path to be registered.
-        self._git(["worktree", "remove", "--force", str(worktree_path)], cwd=repo_dir)
+        self._git(["worktree", "remove", "--force", "--", str(worktree_path)], cwd=repo_dir)
 
     def worktree_prune(self, *, repo_dir: Path) -> None:
         self._git(["worktree", "prune"], cwd=repo_dir)
 
     def delete_local_branch(self, *, cwd: Path, branch: str) -> None:
-        self._git(["branch", "-D", branch], cwd=cwd)
+        self._git(["branch", "-D", "--", branch], cwd=cwd)
 
     def delete_remote_branch(self, *, cwd: Path, branch: str) -> None:
-        self._git(["push", "origin", "--delete", branch], cwd=cwd)
+        self._git(["push", "--delete", "--", "origin", branch], cwd=cwd)
 
     def current_branch(self, *, cwd: Path) -> str:
         return self._git(["branch", "--show-current"], cwd=cwd).strip()
@@ -123,7 +123,7 @@ class GitClient:
         Return True when a merge/rebase/cherry-pick/revert is in progress.
         """
         for ref in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD"):
-            res = self._runner.run(["git", "rev-parse", "-q", "--verify", ref], cwd=cwd, check=False)
+            res = self._runner.run(["git", "rev-parse", "-q", "--verify", "--end-of-options", ref], cwd=cwd, check=False)
             if res.returncode == 0:
                 return True
 
@@ -140,7 +140,7 @@ class GitClient:
 
         Return False when the merge stopped on conflicts (left in place for resolution).
         """
-        res = self._runner.run(["git", "merge", "--no-edit", ref], cwd=cwd, check=False)
+        res = self._runner.run(["git", "merge", "--no-edit", "--", ref], cwd=cwd, check=False)
         if res.returncode == 0:
             return True
         if self.merge_in_progress(cwd=cwd):
@@ -148,7 +148,11 @@ class GitClient:
         raise CommandError(result=res)
 
     def merge_in_progress(self, *, cwd: Path) -> bool:
-        res = self._runner.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=cwd, check=False)
+        res = self._runner.run(
+            ["git", "rev-parse", "-q", "--verify", "--end-of-options", "MERGE_HEAD"],
+            cwd=cwd,
+            check=False,
+        )
         return res.returncode == 0
 
     def unmerged_paths(self, *, cwd: Path) -> list[str]:
@@ -260,7 +264,7 @@ class GitClient:
                     pass
 
     def push(self, *, cwd: Path, branch: str) -> None:
-        self._git(["push", "-u", "origin", f"HEAD:refs/heads/{branch}"], cwd=cwd)
+        self._git(["push", "-u", "--", "origin", f"HEAD:refs/heads/{branch}"], cwd=cwd)
 
     def is_ancestor(self, *, cwd: Path, ancestor: str, descendant: str) -> bool:
         """
@@ -269,7 +273,7 @@ class GitClient:
         Uses `git merge-base --is-ancestor` and treats all non-zero return codes as False.
         """
         res = self._runner.run(
-            ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+            ["git", "merge-base", "--is-ancestor", "--", ancestor, descendant],
             cwd=cwd,
             check=False,
         )

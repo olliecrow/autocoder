@@ -701,7 +701,12 @@ def _notice_once(*, rt, issue_state: IssueState, issue_number: int, key: str, bo
 
 
 def _pr_adoption_problem(pr, *, rt, issue_state: IssueState, issue_number: int, issue_author: str) -> str | None:
-    if pr.is_cross_repository or not is_allowed_login(pr.author, allowed_logins=_cfg_allowed_logins(rt.cfg)):
+    if (
+        pr.is_cross_repository
+        or not is_allowed_login(pr.author, allowed_logins=_cfg_allowed_logins(rt.cfg))
+        or not pr.head_ref_name
+        or pr.head_ref_name.startswith("-")
+    ):
         return "untrusted"
     if _pr_author_matches_issue_author(pr_author=pr.author, issue_author=issue_author):
         return None
@@ -782,11 +787,23 @@ def _find_or_adopt_pr(*, rt: _Runtime, issue_state: IssueState, issue_number: in
 
 def _expected_push_branch(*, rt, issue_state, issue, pr, worktree_dir):
     expected = pr.head_ref_name if pr is not None else issue_state.branch
-    if (not expected or expected == rt.default_branch
-            or (pr is None and not re.fullmatch(rf"autocoder/issue-{issue.number}-[a-z0-9-]+", expected))
-            or (pr is not None and _pr_adoption_problem(pr, rt=rt, issue_state=issue_state,
-                                                       issue_number=issue.number, issue_author=issue.author))
-            or rt.git.current_branch(cwd=worktree_dir) != expected):
+    if (
+        not expected
+        or expected.startswith("-")
+        or expected == rt.default_branch
+        or (pr is None and not re.fullmatch(rf"autocoder/issue-{issue.number}-[a-z0-9-]+", expected))
+        or (
+            pr is not None
+            and _pr_adoption_problem(
+                pr,
+                rt=rt,
+                issue_state=issue_state,
+                issue_number=issue.number,
+                issue_author=issue.author,
+            )
+        )
+        or rt.git.current_branch(cwd=worktree_dir) != expected
+    ):
         raise RuntimeError("worktree is on an unexpected or unsafe branch; restore the issue branch and reply retrigger")
     return expected
 
@@ -1895,7 +1912,7 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
             descendant_ref = None
             if issue_state.branch:
                 if rt.git.branch_exists(cwd=rt.managed_dir, branch=issue_state.branch):
-                    descendant_ref = issue_state.branch
+                    descendant_ref = f"refs/heads/{issue_state.branch}"
                 elif rt.git.remote_branch_exists(cwd=rt.managed_dir, remote="origin", branch=issue_state.branch):
                     descendant_ref = f"origin/{issue_state.branch}"
 
