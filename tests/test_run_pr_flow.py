@@ -1950,3 +1950,98 @@ def test_maybe_run_codex_failure_comment_includes_duration_relative_log_and_dist
     assert expected_hint in body
     assert secret_log_line not in body
     assert str(worktree) not in body
+
+
+def test_discover_default_branch_raises_when_gh_and_git_both_fail(tmp_path: Path) -> None:
+    from autocoder._runner import CmdResult, CommandError
+    from autocoder.run import _discover_default_branch
+
+    def _fail_gh() -> str:
+        raise CommandError(result=CmdResult(args=["gh", "repo", "view"], returncode=1, stdout="", stderr="offline"))
+
+    rt = SimpleNamespace(
+        gh=SimpleNamespace(repo_default_branch=_fail_gh),
+        git=SimpleNamespace(origin_head_branch=lambda *, cwd: ""),
+        managed_dir=tmp_path,
+    )
+    with pytest.raises(RuntimeError, match="unable to discover default branch"):
+        _discover_default_branch(rt=rt)
+
+
+def test_maybe_run_codex_create_pr_failure_and_empty_needs_info_fallback(tmp_path: Path) -> None:
+    from autocoder._runner import CmdResult, CommandError
+
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    issue = IssueDetail(
+        number=1,
+        title="test",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        body="spec",
+        labels=("autocoder", "autocoder:claimed"),
+        comments=(),
+    )
+
+    # 1) create_pr fails after push -> run_failed=True, structured comment with details, needs-info label added.
+    labels_added: list[str] = []
+    gh = _GhStub()
+    gh.list_prs = lambda **kwargs: []
+    gh.search_open_prs_by_body_snippet = lambda **kwargs: []
+    gh.issue_add_labels = lambda *, number, labels: labels_added.extend(labels)
+
+    def _fail_create_pr(**kwargs):
+        raise CommandError(result=CmdResult(args=["gh", "pr", "create"], returncode=1, stdout="", stderr="denied"))
+
+    gh.create_pr = _fail_create_pr
+    rt = SimpleNamespace(
+        repo=SimpleNamespace(host="github.com", full_name="owner/repo"),
+        cfg=SimpleNamespace(mentions=(), allowed_github_logins=("trusted-user",)),
+        default_branch="main",
+        managed_dir=tmp_path / "managed",
+        state_path=tmp_path / "state.json",
+        git=_GitStub(base_sha="base", head_sha="head"),
+        gh=gh,
+        codex=_CodexStub(output=CodexOutput("ready", "implemented change", None, "title", "body", "msg", ())),
+    )
+    st = IssueState(branch="autocoder/issue-1-test", pr=None)
+    _maybe_run_codex(
+        rt=rt,
+        issue_state=st,
+        issue=issue,
+        pr=None,
+        worktree_dir=worktree,
+        trigger_reasons=("issue_updated",),
+        issue_has_comments=True,
+    )
+    assert st.run_failed is True
+    assert labels_added == ["autocoder:needs-info"]
+    assert "unable to open PR automatically" in gh.issue_comments[0][1]
+    assert "implemented change" in gh.issue_comments[0][1]
+
+    # 2) needs_info with empty issue_comment_markdown uses structured fallback template.
+    gh2 = _GhStub()
+    gh2.issue_add_labels = lambda **kwargs: None
+    rt2 = SimpleNamespace(
+        repo=SimpleNamespace(host="github.com", full_name="owner/repo"),
+        cfg=SimpleNamespace(mentions=(), allowed_github_logins=("trusted-user",)),
+        default_branch="main",
+        managed_dir=tmp_path / "managed",
+        state_path=tmp_path / "state.json",
+        git=_GitStub(base_sha="base", head_sha="head"),
+        gh=gh2,
+        codex=_CodexStub(output=CodexOutput("needs_info", "", None, None, None, None, ())),
+    )
+    _maybe_run_codex(
+        rt=rt2,
+        issue_state=IssueState(branch="autocoder/issue-5-demo", pr=None),
+        issue=issue,
+        pr=None,
+        worktree_dir=worktree,
+        trigger_reasons=("issue_updated",),
+        issue_has_comments=True,
+    )
+    assert "needs info to proceed" in gh2.issue_comments[0][1]
+    assert "reply with `confirm`" in gh2.issue_comments[0][1]

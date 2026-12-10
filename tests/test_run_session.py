@@ -115,3 +115,64 @@ def test_run_session_handles_startup_interrupt_and_restores_sigterm_handler(
     assert len(signal_calls) == 2
     assert signal_calls[0][0] == signal.SIGTERM
     assert signal_calls[1] == (signal.SIGTERM, sentinel_prev)
+
+
+def test_run_session_returns_2_when_lock_is_already_held(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(run.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(run, "ensure_instance_id", lambda path: "instance-id")
+    monkeypatch.setattr(
+        run,
+        "load_config",
+        lambda **kwargs: SimpleNamespace(allowed_github_logins=("trusted-user",), mentions=(), codex_sandbox="workspace-write"),
+    )
+    monkeypatch.setattr(run, "managed_clone_dir", lambda repo: tmp_path / "repo")
+    monkeypatch.setattr(run, "repo_state_dir", lambda repo: tmp_path / "state")
+
+    def _busy_lock(**kwargs):
+        raise RuntimeError("autocoder session already running for this repo")
+
+    monkeypatch.setattr(run, "acquire_session_lock", _busy_lock)
+
+    assert run.run_session(repo_ssh_url="git@github.com:owner/repo.git") == 2
+
+
+def test_run_session_runs_iteration_persists_state_and_exits_130_on_sleep_interrupt(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    released = False
+    iterations = 0
+
+    class _Lock:
+        def release(self) -> None:
+            nonlocal released
+            released = True
+
+    monkeypatch.setattr(run.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(run, "ensure_instance_id", lambda path: "instance-id")
+    monkeypatch.setattr(
+        run,
+        "load_config",
+        lambda **kwargs: SimpleNamespace(allowed_github_logins=("trusted-user",), mentions=(), codex_sandbox="workspace-write"),
+    )
+    monkeypatch.setattr(run, "managed_clone_dir", lambda repo: tmp_path / "repo")
+    monkeypatch.setattr(run, "repo_state_dir", lambda repo: tmp_path / "state")
+    monkeypatch.setattr(run, "acquire_session_lock", lambda **kwargs: _Lock())
+    monkeypatch.setattr(run, "_ensure_managed_clone", lambda **kwargs: None)
+    monkeypatch.setattr(run, "_discover_default_branch", lambda **kwargs: "main")
+    monkeypatch.setattr(run, "_resolve_gh_login", lambda gh: "operator")
+    monkeypatch.setattr(run, "_ensure_labels", lambda **kwargs: None)
+
+    def _one_iter(*, rt, state) -> None:
+        nonlocal iterations
+        iterations += 1
+
+    monkeypatch.setattr(run, "_run_one_iteration", _one_iter)
+    monkeypatch.setattr(run.time, "sleep", lambda _s: (_ for _ in ()).throw(KeyboardInterrupt))
+
+    rc = run.run_session(repo_ssh_url="git@github.com:owner/repo.git")
+
+    assert rc == 130
+    assert iterations == 1
+    assert released is True
+    assert (tmp_path / "state" / "state.json").exists()

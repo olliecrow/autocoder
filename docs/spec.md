@@ -22,7 +22,7 @@ Rationale for non-obvious choices belongs in `docs/decisions.md`; this spec focu
 - **post-merge cleanup**: after a PR is merged, autocoder should delete its local worktree(s) and delete local/remote issue branches.
 - **sequential multi-issue per repo session**: within a single target repo, autocoder may own multiple issues at once, but it processes them sequentially (one codex run per issue worktree at a time) with strict per-issue isolation (branch/worktree/PR and fresh codex context per run).
 - **multi-project via multi-process**: multiple repos are supported by running multiple autocoder sessions (for example, separate terminals), one per repo.
-- **per-repo session lock**: autocoder creates a local lock file for the target repo while running to prevent accidental concurrent sessions against the same repo (and cleans up stale locks on restart).
+- **per-repo session lock**: autocoder holds a kernel file lock (`flock`) on `session.lock` for the target repo while running to prevent accidental concurrent sessions against the same repo; the lock file remains on disk as diagnostic metadata and stale PIDs never block restart.
 - **no local system changes**: autocoder must not intentionally modify system files or global configuration; all actions should be confined to its managed workspace and the target repo.
 - **public-project hygiene**: treat every committed artifact as public; do not commit secrets, private data, machine-specific details, or confidential material.
 - **no command allow/deny list**: do not introduce an explicit per-command allowlist/denylist system.
@@ -35,8 +35,9 @@ Rationale for non-obvious choices belongs in `docs/decisions.md`; this spec focu
 - **instance id**: autocoder uses a local-only opaque UUID stored under `~/autocoder/instance_id` for claim comments/log correlation.
 - **attachment size cap**: cap downloaded attachments at 200MB per issue (local-only); exceed => skip download and ask the human for an alternative.
 - **start command**: autocoder is started with `autocoder run <repo-ssh-url>` (no extra required flags).
-- **doctor helper command**: `autocoder doctor <repo-ssh-url>` runs non-mutating preflight checks for local tools, auth state, and remote reachability.
-- **dry-run helper command**: `autocoder dry-run <repo-ssh-url>` prints the planned execution order and paths without mutating state.
+- **doctor helper command**: `autocoder doctor <repo-ssh-url> [--json]` runs non-mutating preflight checks for local tools, config/timeout/log-level/state/instance-id/clone validity, auth state, repository settings, and remote reachability.
+- **dry-run helper command**: `autocoder dry-run <repo-ssh-url> [--json]` validates setup offline (config, allowlist, timeout, log level, and existing `state.json`, exiting `2` on invalid setup) and prints effective config, paths, clone/state presence, owned issues, and planned execution order without mutating state.
+- **status helper command**: `autocoder status <repo-ssh-url> [--json]` inspects local session lock state (via non-blocking shared `flock`), managed clone presence, owned issues (worktree/git/log metadata), and orphaned worktrees with zero GitHub API calls and without mutating state.
 - **label removal cleanup**: when `autocoder` is removed from an issue, autocoder stops and cleans up local state (delete local worktree/branch/artifacts). It should also remove lock labels (`autocoder:claimed`, `autocoder:needs-info`) best-effort. It must not close PRs, close issues, or delete remote branches.
 
 ## Definitions
@@ -157,6 +158,12 @@ Prefer hard-coded defaults where possible; only introduce config when it removes
 Supported keys:
 - `allowed_github_logins`: list of GitHub logins autocoder is allowed to trust for issue authorship / PR mutation checks. Default: empty (deny until configured).
 - `mentions`: list of GitHub logins autocoder may tag when it needs input.
+- `codex_sandbox`: Codex execution sandbox mode (`"workspace-write"` default, or `"danger-full-access"` explicit opt-in).
+
+Validation:
+- Unknown keys in global or per-repo TOML files are rejected with a clear error naming the source file and supported keys.
+- Malformed TOML raises a `ValueError` naming the source file.
+- Invalid `codex_sandbox` values fail setup validation and name the source file.
 
 ## Git defaults
 - base branch: repo default branch
@@ -188,7 +195,7 @@ Preferred approach:
 - use `gh repo view --json defaultBranchRef` and read `.defaultBranchRef.name`.
 
 Fallback (if `gh` is unavailable/offline):
-- use `git remote show origin` and parse `HEAD branch: <name>`.
+- use `git symbolic-ref --short refs/remotes/origin/HEAD` in the managed clone and strip the `origin/` prefix.
 
 ## Codex integration
 Codex is run locally via Codex CLI (not the desktop app) and uses the local user's authentication/subscription.
@@ -218,11 +225,16 @@ Invocation principles:
 - codex should assume each run may be the last before interruption; preserve durable context in repo docs and return `ready` once verified changes exist.
 
 Default sandbox posture:
-- `codex exec --sandbox workspace-write --ask-for-approval never`
+- `codex -a never -m gpt-5.6-sol -c model_reasoning_effort="high" exec -s workspace-write -C <worktree> --output-schema <schema> --output-last-message <output> -`
+
+Structured output validation and failure reporting:
+- Runtime validates the structured JSON written to `--output-last-message` against the required schema (`decision` in `{"needs_info", "ready", "no_action"}`, nullable string fields, and list-of-strings `tests_ran`); missing, empty, malformed, or schema-invalid payloads raise `CodexOutputError`.
+- On Codex failure (including `CodexOutputError`, timeout, or non-zero exit), autocoder posts a redacted `[autocoder]` issue update with `duration_s`, the relative local log pointer `.autocoder/plan/codex-run.log` (never copying log lines to GitHub), and error-specific hints, and applies `autocoder:needs-info` best-effort.
+- On post-Codex failure, autocoder posts a structured `"run failed"` status update with `context` (`branch`, `pr`), `what happens next` (`retrigger`), allowlisted mentions, and local-path/secret redactions.
 
 Notes:
 - autocoder itself still uses `gh` and `git` outside the codex sandbox; keep those operations repo-scoped.
-- if codex cannot be invoked or errors (including timeout), autocoder must post a clear issue status update (as `[autocoder]`) explaining the failure and how to retrigger; it should best-effort apply `autocoder:needs-info`.
+- Subprocess timeouts are bounded by default: `gh` commands use 60s (with 2 retries at 0.5s and 1.5s for transient failures/timeouts on idempotent reads only, never mutations); local `git` commands use 120s, network `git` commands (`fetch`, `push`) use 300s, and `git clone` uses 600s.
 
 ## Long-running and iterative work
 Not all issues can be completed in a single codex run. Example: submitting a cluster job and waiting for completion.
@@ -299,10 +311,11 @@ Sharing outputs:
 - default: summarize results in issue/PR comments.
 - attach raw files only when they belong in the repo (commit them) or when a repo-specific workflow provides an explicit storage location.
 
-`.autocoder/` layout:
+`.autocoder/` layout (all runtime-written files use atomic mode `0600`):
 - `.autocoder/artifacts/`: downloaded inputs and output artifacts (local-only).
-  - include trusted thread context at `.autocoder/artifacts/trusted-thread-context.json` (runtime-generated, includes the trusted initial issue-body snapshot plus filtered issue-author non-bot comments/reviews).
-- `.autocoder/plan/`: the current Codex prompt, output schema, and last structured result (local-only).
+  - `trusted-thread-context.json`: runtime-generated trusted initial issue-body snapshot plus filtered issue-author non-bot comments, PR comments, PR reviews, and inline PR review comments.
+  - `attachments-manifest.json`: downloaded attachment metadata and skip reasons.
+- `.autocoder/plan/`: the current Codex prompt (`codex-prompt.txt`), output schema (`codex-output-schema.json`), last structured result (`codex-last-message.json`), and streamed worker log (`codex-run.log`) (local-only).
 
 ## Terminal logging
 Autocoder should emit structured, high-signal logs to stderr so an operator can understand what it's doing while polling.
@@ -310,7 +323,7 @@ Autocoder should emit structured, high-signal logs to stderr so an operator can 
 Requirements:
 - include timestamp, severity level, and key context (repo, issue, branch, PR, trigger reasons) when applicable.
 - log at least one line per poll iteration, including explicit idle/skip reasons.
-- default verbosity should be useful but not spammy; increase verbosity via `AUTOCODER_LOG_LEVEL=debug`.
+- default verbosity should be useful but not spammy; configure via `AUTOCODER_LOG_LEVEL` (`debug`, `info`, `warn`, `warning`, `error`; default `info`), evaluated dynamically at runtime and validated during setup (`run`, `doctor`, `dry-run`).
 - never print `.env` contents into logs.
 - avoid logging large free-form text bodies (for example issue/PR comment bodies); prefer passing them via stdin to `gh` using `--body-file -` when supported.
 
@@ -401,7 +414,7 @@ Minimum communication behaviors:
 
 ## Private state and setup validation
 
-Create the autocoder home directory with mode `0700` and the instance ID with `0600`; tighten existing modes. Reject invalid repo URLs, config, timeout, state, and empty allowlists before locking or external actions. Return status 2 with a short error. Read the timeout when the client starts, so help works with an invalid timeout.
+Create the autocoder home directory with mode `0700` and the instance ID, state file, and runtime artifacts atomically with mode `0600`; tighten existing modes. Reject invalid repo URLs, unknown/malformed config, invalid `AUTOCODER_LOG_LEVEL`, invalid timeout, invalid state, and empty allowlists before locking or external actions. Return status 2 with a short error. Read the timeout and log level at runtime, so help works with invalid environment variables.
 
 ## PR trust, retries, and branch safety
 
@@ -460,9 +473,11 @@ Post the claim comment before adding the claimed label, so a failed comment cann
 
 Use a kernel file lock for the session lifetime. Keep the lock file after release; its content is diagnostic only. A stale PID never blocks startup. Discover the fallback default branch from the local `origin/HEAD` symbolic ref. Create missing labels only; preserve existing colors and descriptions.
 
-## Doctor setup checks
+## Doctor, dry-run, and status checks
 
-Doctor fails on invalid or empty trust config, disabled issues, insufficient repo permission, or missing Git identity. It warns on classic broad token scopes without printing tokens or identity values. Warnings do not change the exit status. All checks are read-only.
+- `doctor [--json]` fails on invalid or empty trust config, unknown config keys, invalid timeout or log level, invalid state file, unreadable/empty instance id, broken or mismatched managed clone, disabled issues, insufficient repo permission, or missing Git identity. It warns on classic broad token scopes and `codex_sandbox = "danger-full-access"` without printing tokens or identity values. Warnings do not change the exit status. All checks are read-only.
+- `dry-run [--json]` validates setup offline (repo URL, config, non-empty allowlist, timeout, log level, and existing `state.json`), returning exit `2` on invalid setup, and emits effective config, paths, clone/state presence, owned issues, and planned order.
+- `status [--json]` performs strictly read-only local inspection (zero GitHub API calls, safe while `autocoder run` is active) using a non-blocking shared `flock` probe on `session.lock`, reporting lock status, managed clone presence, owned issue state/worktree/log metadata, and orphaned `issue-*` worktrees.
 
 ## State schema
 

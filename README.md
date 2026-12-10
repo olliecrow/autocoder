@@ -66,11 +66,12 @@ allowed_github_logins = ["your-github-login"]
 uv run autocoder run git@github.com:OWNER/REPO.git
 ```
 
-5. Optional quick checks before running.
+5. Optional quick checks and read-only inspection.
 
 ```bash
-uv run autocoder doctor git@github.com:OWNER/REPO.git
-uv run autocoder dry-run git@github.com:OWNER/REPO.git
+uv run autocoder doctor git@github.com:OWNER/REPO.git [--json]
+uv run autocoder dry-run git@github.com:OWNER/REPO.git [--json]
+uv run autocoder status git@github.com:OWNER/REPO.git [--json]
 ```
 
 Show command help.
@@ -111,11 +112,13 @@ autocoder does not run its own OAuth flow.
 ## Helpful tips
 
 - Inspect `.autocoder/plan/codex-run.log` in the issue worktree for worker output. The next run replaces it.
+- Run `autocoder status <repo-ssh-url> [--json]` at any time (even while `autocoder run` is active) to inspect local session lock state, owned issues, worktree health, and orphaned worktrees with zero GitHub API calls.
+- Supported config keys are `allowed_github_logins`, `mentions`, and `codex_sandbox`; unknown keys are rejected on startup.
 - Set `AUTOCODER_CODEX_TIMEOUT_S` to a positive number of seconds (default: 36000).
 - Set `mentions = ["<login>"]` in config for needs-info notifications. Only allowlisted logins are mentioned.
 - Human comments must not start with `[autocoder]`; that prefix identifies bot output.
-- Set `AUTOCODER_LOG_LEVEL=debug` when you need verbose diagnostics.
-- autocoder keeps a per-repo lock, so you do not get two runs on the same repo at once.
+- Set `AUTOCODER_LOG_LEVEL` to `debug`, `info`, `warn`, `warning`, or `error` (default: `info`). Invalid values fail setup validation.
+- autocoder keeps a per-repo kernel `flock` lock (`session.lock`), so you do not get two runs on the same repo at once.
 
 ## Known limitations
 

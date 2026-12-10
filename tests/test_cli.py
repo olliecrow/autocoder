@@ -92,4 +92,19 @@ def test_cli_completion_prints_script(shell: str, capsys: pytest.CaptureFixture[
 def test_parser_help_mentions_completion_install() -> None:
     help_text = cli._build_parser().format_help()
     assert "completion" in help_text
+    assert "status" in help_text
     assert "autocoder completion zsh" in help_text
+
+
+def test_cli_version_and_invalid_subcommand(capsys: pytest.CaptureFixture[str]) -> None:
+    from autocoder import __version__
+
+    with pytest.raises(SystemExit) as exc_ver:
+        cli.main(["--version"])
+    assert exc_ver.value.code == 0
+    assert __version__ in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as exc_bad:
+        cli.main(["nonexistent-cmd"])
+    assert exc_bad.value.code == 2
+    assert "invalid choice" in capsys.readouterr().err

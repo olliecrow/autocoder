@@ -71,6 +71,16 @@ def test_state_rejects_legacy_schema(tmp_path):
         ({"issues": {"1": []}}, "issues.1"),
         ({"issues": {"1": {"branch": 3}}}, "issues.1.branch"),
         ({"issues": {"1": {"pr": "3"}}}, "issues.1.pr"),
+        ({"issues": {"1": {"pr": True}}}, "issues.1.pr"),
+        ({"issues": {"0": {}}}, "positive integer"),
+        ({"issues": {"-2": {}}}, "positive integer"),
+        ({"issues": {"1": {"run_failed": "yes"}}}, "run_failed"),
+        ({"issues": {"1": {"pr_search_done": 1}}}, "pr_search_done"),
+        ({"issues": {"1": {"local_changes_after_run": 0}}}, "local_changes_after_run"),
+        ({"issues": {"1": {"last_notice": 99}}}, "last_notice"),
+        ({"issues": {"1": {"merge_conflict_paths": "a.py"}}}, "merge_conflict_paths"),
+        ({"issues": {"1": {"merge_conflict_paths": ["a\nb"]}}}, "merge_conflict_paths"),
+        ({"issues": {"1": {"merge_staged_paths": [""]}}}, "merge_staged_paths"),
     ],
 )
 def test_state_rejects_invalid_shapes(tmp_path: Path, payload: object, message: str) -> None:

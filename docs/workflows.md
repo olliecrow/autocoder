@@ -15,7 +15,7 @@ This document defines how work is tracked without carrying unnecessary task hist
 - `/plan/current/notes-index.md`: compact index of active workstreams and pointers to detailed notes (create as needed).
 - `/plan/current/orchestrator-status.md`: packet/status board for parallel or subagent work (create as needed).
 - `/plan/handoffs/`: sequential handoff summaries for staged automation workflows.
-- Runtime issue-worktree scratch uses `.autocoder/plan/` (for example `.autocoder/plan/current/...`); keep that local to the issue worktree.
+- Runtime issue-worktree scratch uses `.autocoder/` (`.autocoder/artifacts/` for trusted context and downloaded attachments; `.autocoder/plan/` for the Codex prompt, output schema, last structured message, and `codex-run.log`); keep it local to the issue worktree.
 - Never place secrets, raw credentials, or confidential internal data in plan notes; use sanitized summaries.
 
 ## Parallel and subagent workflows

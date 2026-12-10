@@ -299,56 +299,41 @@ Enforcement:
 References:
 `AGENTS.md`
 
-## Private state and setup validation
+Decision:
+Expose `autocoder status` using a non-blocking shared `flock` probe and zero GitHub API calls.
+Context:
+Operators need to inspect whether a session is running, which issues are owned, and whether worktrees or logs need attention while `autocoder run` may already hold the session lock or when offline.
+Rationale:
+Probing `session.lock` with `O_RDONLY | O_NOFOLLOW` and `LOCK_SH | LOCK_NB` reports active vs. stale lock status without creating, mutating, or contending with the active exclusive lock. Avoiding GitHub API calls keeps `status` fast, offline-safe, and free of rate-limit cost.
+Trade-offs:
+`status` reflects local state, worktrees, and lock ownership only; it does not fetch live GitHub issue or PR updates.
+Enforcement:
+`inspect_session_lock` in `src/autocoder/lock.py` and `run_status` in `src/autocoder/preflight.py`, covered by `tests/test_lock.py`, `tests/test_preflight.py`, and `tests/test_cli.py`.
+References:
+`src/autocoder/lock.py`, `src/autocoder/preflight.py`, `docs/spec.md`
 
-Create the autocoder home directory with mode `0700` and the instance ID with `0600`; tighten existing modes. Reject invalid repo URLs, config, timeout, state, and empty allowlists before locking or external actions. Return status 2 with a short error. Read the timeout when the client starts, so help works with an invalid timeout.
+Decision:
+Bound every `git` and `gh` subprocess with explicit timeouts and retry transient failures only on idempotent `gh` reads.
+Context:
+Unbounded network subprocesses can hang a single-process polling session indefinitely, while transient GitHub 5xx/rate-limit/network blips during polling should not abort an iteration.
+Rationale:
+Fixed timeouts (60s `gh`, 120s local `git`, 300s network `git`, 600s `git clone`) keep the loop responsive, and retrying only idempotent `gh` reads (2 retries at 0.5s/1.5s) absorbs transient read faults without risking duplicate comments, labels, or PRs from retried mutations.
+Trade-offs:
+Slow networks or very large clones may hit the default timeout; non-retryable 4xx errors fail fast.
+Enforcement:
+`GhClient._run_idempotent_read`, `GitClient` timeout constants, and process-group teardown in `SubprocessRunner`.
+References:
+`src/autocoder/gh.py`, `src/autocoder/git.py`, `src/autocoder/_runner.py`, `docs/spec.md`
 
-## PR trust, retries, and branch safety
-
-Ignore fork and non-allowlisted PRs without GitHub comments. Filter candidates before counting them. Search issue references once per ownership state; check exact issue numbers and the issue author. Report trusted conflicts and closed PRs once per situation.
-
-Never adopt the branch currently checked out by Codex. Before committing or pushing, require the expected issue branch (or a trusted PR head), never the default branch. Push `HEAD:refs/heads/<expected-branch>`.
-
-Consume input before post-run actions and cursor refresh. An interrupt (Ctrl-C or SIGTERM) during a run restores the input cursors, so a restart handles the same input. If these actions fail, keep a failure flag and require new issue-author input (`retrigger`) before another run, even with dirty files or pending base sync. Report the failure once per run (polls without new input stay quiet) and add needs-info on a best-effort basis.
-
-## Attachment URL boundary
-
-Fetch only GitHub attachment paths and image hosts. Raw content must belong to the target repo. Allow the GitHub user-asset S3 host only as a redirect target. Strip credentials across hosts; send tokens only to the initial repo host or same-repo raw content. Never fetch issue, PR, or documentation HTML links. Record skipped URLs and reasons in the attachment manifest. Private attachment authentication is unverified; commit inaccessible files to the issue branch instead.
-
-## Redact outgoing text
-
-Redact known token and private-key formats in every GitHub title, body, and comment. Also redact exact values of at least eight characters from secret-named environment variables and all assignments in the managed clone `.env`. Apply the same filter to generated commit messages. Redaction is defense in depth; never give the worker unrelated credentials.
-
-Scan outgoing added lines before each push and block likely secrets. Committed files were not checked before, and Codex can read every file the host user can read. The scan skips merged-in default-branch history so upstream test fixtures do not block a push. It is defense in depth; a dedicated OS user is the main control.
-
-Security CI rejects every gitleaks error log. A zero scanned count fails only
-when a commit in the range adds lines: gitleaks legitimately reports zero for
-file deletions, pure renames, mode changes, and empty commits. Check each commit
-patch as text, because a net diff can hide later-deleted additions and numstat
-can still report binary files without line counts.
-
-## Execution isolation default
-
-Default to `codex_sandbox = "workspace-write"`. Keep unrestricted execution as an explicit `danger-full-access` opt-in for isolated workers. This changes earlier behavior: sandboxed tasks can fail when they need network or external filesystem access. autocoder performs its own commit and push outside the sandbox. Use a single-repo fine-grained GitHub token, a repo deploy key, and default-branch protection. Trust repo writers and allowlisted issue authors at code-execution level. No live Codex run was used to validate sandbox-dependent task capabilities.
-
-## Bounded worker output and process lifetime
-
-Stream worker output to `.autocoder/plan/codex-run.log` with mode `0600`, replacing the previous log. Never send the log to GitHub. Run the worker and every other command autocoder starts (`git`, `gh`) in a new session (own process group, no controlling terminal; stdin is empty unless autocoder sends input, so commands cannot prompt). On timeout or interruption, send SIGTERM to the group so git can remove its lock files, wait (10 s for the worker, 5 s otherwise), then SIGKILL what remains. This bounds output memory and prevents abandoned commands and stale locks after a cancelled run. A lock left after the SIGKILL fallback is not removed automatically.
-
-## Claims converge before execution
-
-Post the claim comment before adding the claimed label, so a failed comment cannot leave a labelled orphan. Read claims back after claiming and before worker execution. If another instance owns the latest valid allowlisted claim, stop local work without changing shared labels or PRs. Accept only issue-specific autocoder branch names from claim comments.
-
-## Local lock and bootstrap
-
-Use a kernel file lock for the session lifetime. Keep the lock file after release; its content is diagnostic only. A stale PID never blocks startup. Discover the fallback default branch from the local `origin/HEAD` symbolic ref. Create missing labels only; preserve existing colors and descriptions.
-
-## Doctor setup checks
-
-Doctor fails on invalid or empty trust config, disabled issues, insufficient repo permission, or missing Git identity. It warns on classic broad token scopes without printing tokens or identity values. Warnings do not change the exit status. All checks are read-only.
-
-## State schema
-
-Only the multi-issue `issues` state schema is supported. Reject legacy single-issue files with a clear setup error; remove the old state file to start fresh. Validate retry and PR-search flags as booleans. Aggregate trusted PR author conflicts into one notice per candidate set.
-
-PR discovery skips head lookups when the remote branch does not exist. PR summaries include trust fields, so untrusted candidates need no detail request. The issue-reference search runs once per ownership state.
+Decision:
+Consolidate canonical security, isolation, locking, bootstrap, state-schema, and doctor behavior contracts in `docs/spec.md` rather than duplicating prose in `docs/decisions.md`.
+Context:
+Several operational contracts (private `0700`/`0600` state files and setup validation, PR trust and branch safety, attachment URL boundaries, outgoing redaction and pre-push secret scanning, `workspace-write` sandbox default, bounded `.autocoder/plan/codex-run.log` output with process-group termination, claim convergence, kernel `flock` and `origin/HEAD` bootstrap, read-only doctor/dry-run diagnostics, and the multi-issue state schema) were previously copied verbatim between both files, creating drift risk.
+Rationale:
+Keeping behavior contracts in `docs/spec.md` and rationale in `docs/decisions.md` maintains one canonical source per fact.
+Trade-offs:
+Readers looking for exact rules must consult `docs/spec.md`.
+Enforcement:
+`docs/spec.md` owns those contracts; `tests/` enforces each invariant directly.
+References:
+`docs/spec.md`
