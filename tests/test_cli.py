@@ -20,31 +20,41 @@ def test_cli_run_routes_to_run_session(monkeypatch) -> None:
 
 
 def test_cli_doctor_routes_to_run_doctor(monkeypatch) -> None:
-    called: dict[str, str] = {}
+    called: dict[str, object] = {}
 
-    def _fake_doctor(*, repo_ssh_url: str) -> int:
+    def _fake_doctor(*, repo_ssh_url: str, json_output: bool = False) -> int:
         called["repo"] = repo_ssh_url
+        called["json_output"] = json_output
         return 23
 
     monkeypatch.setattr(cli, "run_doctor", _fake_doctor)
 
     rc = cli.main(["doctor", "git@github.com:owner/repo.git"])
     assert rc == 23
-    assert called["repo"] == "git@github.com:owner/repo.git"
+    assert called == {"repo": "git@github.com:owner/repo.git", "json_output": False}
+
+    rc_json = cli.main(["doctor", "git@github.com:owner/repo.git", "--json"])
+    assert rc_json == 23
+    assert called == {"repo": "git@github.com:owner/repo.git", "json_output": True}
 
 
 def test_cli_dry_run_routes_to_run_dry_run(monkeypatch) -> None:
-    called: dict[str, str] = {}
+    called: dict[str, object] = {}
 
-    def _fake_dry_run(*, repo_ssh_url: str) -> int:
+    def _fake_dry_run(*, repo_ssh_url: str, json_output: bool = False) -> int:
         called["repo"] = repo_ssh_url
+        called["json_output"] = json_output
         return 29
 
     monkeypatch.setattr(cli, "run_dry_run", _fake_dry_run)
 
     rc = cli.main(["dry-run", "git@github.com:owner/repo.git"])
     assert rc == 29
-    assert called["repo"] == "git@github.com:owner/repo.git"
+    assert called == {"repo": "git@github.com:owner/repo.git", "json_output": False}
+
+    rc_json = cli.main(["dry-run", "git@github.com:owner/repo.git", "--json"])
+    assert rc_json == 29
+    assert called == {"repo": "git@github.com:owner/repo.git", "json_output": True}
 
 
 @pytest.mark.parametrize("shell", ["bash", "zsh"])
@@ -53,6 +63,7 @@ def test_cli_completion_prints_script(shell: str, capsys: pytest.CaptureFixture[
     out = capsys.readouterr().out
     assert rc == 0
     assert "autocoder" in out
+    assert "--json" in out
     assert "help:show help text" not in out
     assert 'commands="run doctor dry-run completion help"' not in out
     assert " help" not in out

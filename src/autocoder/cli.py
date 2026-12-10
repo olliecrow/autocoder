@@ -25,8 +25,15 @@ _autocoder_completion() {
     completion)
       COMPREPLY=( $(compgen -W "bash zsh" -- "${cur}") )
       ;;
-    run|doctor|dry-run)
+    run)
       COMPREPLY=()
+      ;;
+    doctor|dry-run)
+      if [[ "${cur}" == -* ]]; then
+        COMPREPLY=( $(compgen -W "--json" -- "${cur}") )
+      else
+        COMPREPLY=()
+      fi
       ;;
     *)
       COMPREPLY=( $(compgen -W "${commands}" -- "${cur}") )
@@ -52,6 +59,9 @@ _autocoder() {
     completion)
       _values 'shell' bash zsh
       ;;
+    doctor|dry-run)
+      _arguments '--json[emit machine-readable JSON output]' '1:repository SSH URL:'
+      ;;
     *)
       _message 'repository SSH URL'
       ;;
@@ -68,8 +78,8 @@ def _build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Examples:\n"
             "  autocoder run git@github.com:owner/repo.git\n"
-            "  autocoder doctor git@github.com:owner/repo.git\n"
-            "  autocoder dry-run git@github.com:owner/repo.git\n"
+            "  autocoder doctor git@github.com:owner/repo.git [--json]\n"
+            "  autocoder dry-run git@github.com:owner/repo.git [--json]\n"
             "  autocoder completion zsh > ~/.zsh/completions/_autocoder"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -90,12 +100,14 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Run non-mutating preflight checks for one repository.",
     )
     doctor_p.add_argument("repo_ssh_url", help=_REPO_HELP)
+    doctor_p.add_argument("--json", action="store_true", dest="json_output", help="emit machine-readable JSON output")
     dry_run_p = sub.add_parser(
         "dry-run",
         help="show planned execution order",
         description="Print planned run order without mutating any repository state.",
     )
     dry_run_p.add_argument("repo_ssh_url", help=_REPO_HELP)
+    dry_run_p.add_argument("--json", action="store_true", dest="json_output", help="emit machine-readable JSON output")
     completion_p = sub.add_parser(
         "completion",
         help="print shell completion script",
@@ -112,9 +124,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "run":
         return run_session(repo_ssh_url=args.repo_ssh_url)
     if args.cmd == "doctor":
-        return run_doctor(repo_ssh_url=args.repo_ssh_url)
+        return run_doctor(repo_ssh_url=args.repo_ssh_url, json_output=args.json_output)
     if args.cmd == "dry-run":
-        return run_dry_run(repo_ssh_url=args.repo_ssh_url)
+        return run_dry_run(repo_ssh_url=args.repo_ssh_url, json_output=args.json_output)
     if args.cmd == "completion":
         print(_completion_script(args.shell), end="")
         return 0
