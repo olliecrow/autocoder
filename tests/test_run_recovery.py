@@ -637,7 +637,7 @@ def test_default_branch_merge_sync_runs_once_per_default_sha(tmp_path, monkeypat
     branch = 'autocoder/issue-1-test'
     gh = _GhStub(issue=issue)
     git = _GitStub(default_sha='new-base', branch=branch, dirty_status='')
-    git.is_ancestor = lambda **kwargs: False  # the merge stays unresolved after each run
+    git.is_ancestor = lambda **kwargs: kwargs['ancestor'] != 'origin/main'  # the merge stays unresolved after each run
     merges = []
     git.merge = lambda **kwargs: merges.append((kwargs['cwd'], kwargs['ref'])) or False
     state = RepoState(issues={1: IssueState(branch=branch, last_seen_issue_updated_at='now',
@@ -730,7 +730,10 @@ def test_clean_unpublished_merge_gets_one_sync_notice(tmp_path, monkeypatch):
     git = _GitStub(default_sha='new-base', branch=branch, dirty_status='')
     # Local merge succeeds, but no_action/needs_info does not push it.
     merged = []
-    git.is_ancestor = lambda **kw: bool(merged) and not kw['descendant'].startswith('origin/autocoder/')
+    git.is_ancestor = lambda **kw: (
+        kw['ancestor'] != 'origin/main'
+        or (bool(merged) and not kw['descendant'].startswith('origin/autocoder/'))
+    )
     git.merge = lambda **kw: merged.append(True) or True
     state = RepoState(issues={1: IssueState(branch=branch, last_seen_issue_updated_at='now',
                                           last_seen_default_branch_sha='old-base',
@@ -800,3 +803,207 @@ def test_blocked_conflict_run_posts_one_notice_per_run(tmp_path, monkeypatch):
     gh._issue = replace(issue, updated_at='later', comments=(IssueComment('c1', 'trusted-user', 'retrigger', 'l', 'l', ''),))
     runmod._run_one_iteration(rt=_iteration_runtime(tmp_path, gh, git), state=state)
     assert _status_comments(gh) == ['[autocoder]\n\nPush blocked: unresolved merge conflicts'] * 2
+
+
+def test_branch_guard_aborts_before_merge_and_codex_on_mismatch(tmp_path: Path, monkeypatch) -> None:
+    issue = IssueDetail(
+        number=1,
+        title="t",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:05:00Z",
+        author="trusted-user",
+        body="do work",
+        labels=("autocoder", "autocoder:claimed"),
+        comments=(),
+    )
+    branch = "autocoder/issue-1-test"
+    gh = _GhStub(issue=issue)
+    gh.issue_add_labels = lambda **kwargs: None
+    git = _GitStub(default_sha="base", branch=branch, dirty_status="")
+    git.current_branch = lambda *, cwd: "wrong-branch"
+    git.merge = lambda **kwargs: (_ for _ in ()).throw(AssertionError("merge must not run on wrong branch"))
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    monkeypatch.setattr(runmod, "issue_worktree_dir", lambda *args: worktree)
+    monkeypatch.setattr(runmod, "_ensure_worktree", lambda **kwargs: worktree)
+    monkeypatch.setattr(
+        runmod,
+        "_maybe_run_codex",
+        lambda **kwargs: (_ for _ in ()).throw(AssertionError("codex must not run on wrong branch")),
+    )
+    state = RepoState(issues={1: IssueState(branch=branch)})
+
+    runmod._run_one_iteration(rt=_iteration_runtime(tmp_path, gh, git), state=state)
+
+    assert state.issues[1].run_failed is True
+    assert any("unexpected branch" in body for _, body in gh.issue_comments)
+
+
+def test_origin_branch_synced_before_default_branch_merge(tmp_path: Path, monkeypatch) -> None:
+    issue = IssueDetail(
+        number=1,
+        title="t",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:05:00Z",
+        author="trusted-user",
+        body="do work",
+        labels=("autocoder", "autocoder:claimed"),
+        comments=(),
+    )
+    branch = "autocoder/issue-1-test"
+    gh = _GhStub(issue=issue)
+    git = _GitStub(default_sha="new-base", branch=branch, dirty_status="")
+    merges: list[str] = []
+    git.is_ancestor = lambda **kwargs: kwargs["ancestor"] in merges
+    git.merge = lambda *, cwd, ref: merges.append(ref) or True
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    monkeypatch.setattr(runmod, "issue_worktree_dir", lambda *args: worktree)
+    monkeypatch.setattr(runmod, "_ensure_worktree", lambda **kwargs: worktree)
+    codex_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(runmod, "_maybe_run_codex", lambda **kwargs: codex_calls.append(kwargs["trigger_reasons"]))
+    state = RepoState(issues={1: IssueState(branch=branch, last_seen_default_branch_sha="old-base")})
+
+    runmod._run_one_iteration(rt=_iteration_runtime(tmp_path, gh, git), state=state)
+
+    assert merges == [f"origin/{branch}", "origin/main"]
+    assert len(codex_calls) == 1
+
+
+def test_multiple_or_authors_notice_skips_merge_and_codex_until_answered(tmp_path: Path, monkeypatch) -> None:
+    from autocoder.gh import PullRequestDetail, PullRequestSummary
+
+    issue = IssueDetail(
+        number=1,
+        title="t",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:05:00Z",
+        author="trusted-user",
+        body="do work",
+        labels=("autocoder", "autocoder:claimed"),
+        comments=(),
+    )
+    branch = "autocoder/issue-1-test"
+    pr1 = PullRequestDetail(10, "p1", "", "OPEN", "now", "trusted-user", branch, "main", False, None, "", (), ())
+    pr2 = PullRequestDetail(11, "p2", "", "OPEN", "now", "trusted-user", branch, "main", False, None, "", (), ())
+    s1 = PullRequestSummary(10, "p1", "", "OPEN", "now", branch, "main", False, "trusted-user", "")
+    s2 = PullRequestSummary(11, "p2", "", "OPEN", "now", branch, "main", False, "trusted-user", "")
+    gh = _GhStub(issue=issue)
+    gh.list_prs = lambda **kwargs: [s1, s2]
+    gh.view_pr = lambda *, number, include_comments=False: pr1 if number == 10 else pr2
+    git = _GitStub(default_sha="base", branch=branch, dirty_status="")
+    git.merge = lambda **kwargs: (_ for _ in ()).throw(AssertionError("merge must not run while PR ambiguous"))
+    monkeypatch.setattr(
+        runmod,
+        "_maybe_run_codex",
+        lambda **kwargs: (_ for _ in ()).throw(AssertionError("codex must not run while PR ambiguous")),
+    )
+    state = RepoState(issues={1: IssueState(branch=branch)})
+
+    runmod._run_one_iteration(rt=_iteration_runtime(tmp_path, gh, git), state=state)
+
+    assert state.issues[1].last_notice == "multiple:10,11"
+    assert len(gh.issue_comments) == 1
+
+
+def test_claim_checks_sort_by_created_at_do_not_self_evict_without_label_and_verify_before_readd(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    my_id = "11111111-1111-1111-1111-111111111111"
+    other_id = "22222222-2222-2222-2222-222222222222"
+    branch = "autocoder/issue-1-test"
+
+    # Old foreign claim was edited later (newer updated_at), but our claim has newer created_at -> we still own it!
+    old_foreign_edited = IssueComment(
+        id="c1",
+        author="trusted-user",
+        body=f"[autocoder]\n\ninstance: {other_id}\nbranch: {branch}",
+        created_at="2026-02-13T00:00:01Z",
+        updated_at="2026-02-13T01:00:00Z",
+        url="",
+    )
+    newer_mine = IssueComment(
+        id="c2",
+        author="trusted-user",
+        body=f"[autocoder]\n\ninstance: {my_id}\nbranch: {branch}",
+        created_at="2026-02-13T00:05:00Z",
+        updated_at="2026-02-13T00:05:00Z",
+        url="",
+    )
+    # Wrong issue prefix claim comment must be ignored consistently.
+    wrong_prefix = IssueComment(
+        id="c3",
+        author="trusted-user",
+        body=f"[autocoder]\n\ninstance: {other_id}\nbranch: autocoder/issue-99-other",
+        created_at="2026-02-13T00:10:00Z",
+        updated_at="2026-02-13T00:10:00Z",
+        url="",
+    )
+    issue_missing_label = IssueDetail(
+        number=1,
+        title="t",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:10:00Z",
+        author="trusted-user",
+        body="work",
+        labels=("autocoder",),  # autocoder:claimed missing!
+        comments=(old_foreign_edited, newer_mine, wrong_prefix),
+    )
+
+    added_labels: list[tuple[int, tuple[str, ...]]] = []
+    gh = _GhStub(issue=issue_missing_label)
+    gh.issue_add_labels = lambda *, number, labels: added_labels.append((number, tuple(labels)))
+    git = _GitStub(default_sha="base", branch=branch, dirty_status="")
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    monkeypatch.setattr(runmod, "issue_worktree_dir", lambda *args: worktree)
+    monkeypatch.setattr(runmod, "_ensure_worktree", lambda **kwargs: worktree)
+    codex_runs: list[int] = []
+    monkeypatch.setattr(runmod, "_maybe_run_codex", lambda **kwargs: codex_runs.append(1))
+    rt = SimpleNamespace(
+        repo=SimpleNamespace(owner="owner", name="repo", full_name="owner/repo"),
+        cfg=SimpleNamespace(allowed_github_logins=ALLOWED, mentions=()),
+        instance_id=my_id,
+        managed_dir=tmp_path,
+        default_branch="main",
+        gh=gh,
+        git=git,
+    )
+    state = RepoState(issues={1: IssueState(branch=branch)})
+
+    runmod._run_one_iteration(rt=rt, state=state)
+
+    assert 1 in state.issues
+    assert codex_runs == [1]
+    assert added_labels == [(1, ("autocoder:claimed",))]
+
+    # Now if another instance owns the latest claim while label is missing, must NOT re-add label and must stop work.
+    newer_foreign = IssueComment(
+        id="c4",
+        author="trusted-user",
+        body=f"[autocoder]\n\ninstance: {other_id}\nbranch: {branch}",
+        created_at="2026-02-13T00:20:00Z",
+        updated_at="2026-02-13T00:20:00Z",
+        url="",
+    )
+    gh._issue = IssueDetail(
+        number=1,
+        title="t",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:20:00Z",
+        author="trusted-user",
+        body="work",
+        labels=("autocoder",),
+        comments=(newer_mine, newer_foreign),
+    )
+    added_labels.clear()
+    monkeypatch.setattr(runmod, "_cleanup_local", lambda **kwargs: None)
+    runmod._run_one_iteration(rt=rt, state=state)
+    assert added_labels == []
+    assert state.issues == {}

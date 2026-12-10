@@ -1527,3 +1527,223 @@ def test_sync_attachments_skips_auth_token_when_no_allowed_urls_and_posts_skip_n
     assert comments[0][1].startswith("[autocoder]\n\n")
     assert "https://external.example/report.pdf" in comments[0][1]
     assert "not-attachment" in comments[0][1]
+
+
+def test_find_or_adopt_pr_preserves_pr_on_transient_error_and_prefers_open_over_closed() -> None:
+    from autocoder.gh import PullRequestSummary
+
+    transient = CommandError(
+        result=CmdResult(args=["gh", "pr", "view"], returncode=1, stdout="", stderr="502 Bad Gateway")
+    )
+    gh_err = SimpleNamespace(view_pr=lambda **kwargs: (_ for _ in ()).throw(transient))
+    rt_err = SimpleNamespace(gh=gh_err, cfg=SimpleNamespace(allowed_github_logins=("trusted-user",)))
+    state_err = IssueState(branch="autocoder/issue-1-test", pr=42)
+    with pytest.raises(CommandError):
+        _find_or_adopt_pr(rt=rt_err, issue_state=state_err, issue_number=1, issue_author="trusted-user")
+    assert state_err.pr == 42
+
+    closed_pr = PullRequestDetail(
+        number=10,
+        title="old",
+        url="https://example.test/pr/10",
+        state="CLOSED",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        head_ref_name="autocoder/issue-1-test",
+        base_ref_name="main",
+        is_cross_repository=False,
+        merged_at=None,
+        body="Fixes #1",
+        comments=(),
+        reviews=(),
+    )
+    open_pr = PullRequestDetail(
+        number=11,
+        title="new",
+        url="https://example.test/pr/11",
+        state="OPEN",
+        updated_at="2026-02-13T01:00:00Z",
+        author="trusted-user",
+        head_ref_name="autocoder/issue-1-test",
+        base_ref_name="main",
+        is_cross_repository=False,
+        merged_at=None,
+        body="Fixes #1",
+        comments=(),
+        reviews=(),
+    )
+    summaries = [
+        PullRequestSummary(10, "old", closed_pr.url, "CLOSED", closed_pr.updated_at, closed_pr.head_ref_name, "main", False, "trusted-user", "Fixes #1"),
+        PullRequestSummary(11, "new", open_pr.url, "OPEN", open_pr.updated_at, open_pr.head_ref_name, "main", False, "trusted-user", "Fixes #1"),
+    ]
+    gh = SimpleNamespace(
+        list_prs=lambda **kwargs: summaries,
+        view_pr=lambda *, number, include_comments=False: open_pr if number == 11 else closed_pr,
+        issue_comment=lambda **kwargs: (_ for _ in ()).throw(AssertionError("unexpected comment")),
+    )
+    rt = SimpleNamespace(
+        gh=gh,
+        gh_login="trusted-user",
+        cfg=SimpleNamespace(allowed_github_logins=("trusted-user",)),
+        git=SimpleNamespace(remote_branch_exists=lambda **kwargs: True),
+        managed_dir=Path("."),
+    )
+    state = IssueState(branch="autocoder/issue-1-test", pr=None)
+    adopted = _find_or_adopt_pr(rt=rt, issue_state=state, issue_number=1, issue_author="trusted-user")
+    assert adopted is not None
+    assert adopted.number == 11
+    assert state.pr == 11
+
+
+def test_maybe_run_codex_re_searches_before_create_pr_and_surfaces_create_pr_error(tmp_path: Path) -> None:
+    from autocoder.gh import PullRequestSummary
+
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    branch = "autocoder/issue-1-test"
+    issue = IssueDetail(
+        number=1,
+        title="t",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        body="desc",
+        labels=("autocoder", "autocoder:claimed"),
+        comments=(),
+    )
+    # Part 1: pr_search_done is already True, but a matching PR was opened while Codex ran -> adopt instead of create_pr.
+    existing_pr = PullRequestDetail(
+        number=99,
+        title="already opened",
+        url="https://example.test/pr/99",
+        state="OPEN",
+        updated_at="2026-02-13T00:05:00Z",
+        author="trusted-user",
+        head_ref_name="custom-branch",
+        base_ref_name="main",
+        is_cross_repository=False,
+        merged_at=None,
+        body="Fixes #1",
+        comments=(),
+        reviews=(),
+    )
+    existing_summary = PullRequestSummary(
+        99, "already opened", existing_pr.url, "OPEN", existing_pr.updated_at, "custom-branch", "main", False, "trusted-user", "Fixes #1"
+    )
+    searches: list[str] = []
+    edits: list[int] = []
+    gh1 = _GhStub()
+    gh1.view_issue = lambda **kwargs: issue
+    gh1.list_prs = lambda **kwargs: []
+    gh1.search_open_prs_by_body_snippet = lambda *, query, limit=10: searches.append(query) or [existing_summary]
+    gh1.view_pr = lambda *, number, include_comments=False: existing_pr
+    gh1.edit_pr = lambda *, number, title=None, body=None: edits.append(number)
+    git1 = _GitStub(base_sha="base", head_sha="head")
+    codex1 = _CodexStub(output=CodexOutput("ready", "implemented", None, "PR title", "PR body", "commit msg", ()))
+    rt1 = SimpleNamespace(
+        repo=SimpleNamespace(full_name="owner/repo"),
+        cfg=SimpleNamespace(mentions=(), allowed_github_logins=("trusted-user",)),
+        default_branch="main",
+        managed_dir=tmp_path / "managed",
+        state_path=tmp_path / "state.json",
+        git=git1,
+        gh=gh1,
+        codex=codex1,
+    )
+    state1 = IssueState(branch=branch, pr=None, pr_search_done=True)
+    _maybe_run_codex(rt=rt1, issue_state=state1, issue=issue, pr=None, worktree_dir=worktree, trigger_reasons=("issue_updated",))
+    assert len(searches) == 1
+    assert gh1.created_pr_calls == 0
+    assert state1.pr == 99
+    assert edits == [99]
+
+    # Part 2: create_pr raises CommandError -> sets run_failed=True, posts explicit error (not hidden), adds needs-info.
+    added_labels: list[tuple[int, tuple[str, ...]]] = []
+    gh2 = _GhStub()
+    gh2.view_issue = lambda **kwargs: issue
+    gh2.list_prs = lambda **kwargs: []
+    gh2.search_open_prs_by_body_snippet = lambda **kwargs: []
+    gh2.create_pr = lambda **kwargs: (_ for _ in ()).throw(
+        CommandError(result=CmdResult(args=["gh", "pr", "create"], returncode=1, stdout="", stderr="GraphQL: permission denied"))
+    )
+    gh2.issue_add_labels = lambda *, number, labels: added_labels.append((number, tuple(labels)))
+    rt2 = SimpleNamespace(
+        repo=SimpleNamespace(full_name="owner/repo"),
+        cfg=SimpleNamespace(mentions=(), allowed_github_logins=("trusted-user",)),
+        default_branch="main",
+        managed_dir=tmp_path / "managed",
+        state_path=tmp_path / "state.json",
+        git=_GitStub(base_sha="base", head_sha="head"),
+        gh=gh2,
+        codex=codex1,
+    )
+    state2 = IssueState(branch=branch, pr=None)
+    _maybe_run_codex(rt=rt2, issue_state=state2, issue=issue, pr=None, worktree_dir=worktree, trigger_reasons=("issue_updated",))
+    assert state2.run_failed is True
+    assert state2.pr is None
+    assert len(gh2.issue_comments) == 1
+    assert "unable to open PR automatically" in gh2.issue_comments[0][1]
+    assert "permission denied" in gh2.issue_comments[0][1]
+    assert added_labels == [(1, ("autocoder:needs-info",))]
+
+
+def test_prepare_trusted_context_omits_mutable_pr_title_and_ensure_worktree_creates_plan_dir(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import autocoder.run as runmod
+
+    worktree = tmp_path / "existing-worktree"
+    worktree.mkdir()
+    issue = IssueDetail(
+        number=1,
+        title="t",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        body="initial",
+        labels=("autocoder",),
+        comments=(),
+    )
+    pr = PullRequestDetail(
+        number=9,
+        title="UNTRUSTED MUTABLE TITLE",
+        url="https://example.test/pr/9",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        head_ref_name="autocoder/issue-1-t",
+        base_ref_name="main",
+        is_cross_repository=False,
+        merged_at=None,
+        body="Fixes #1",
+        comments=(),
+        reviews=(),
+    )
+    rt = SimpleNamespace(
+        repo=SimpleNamespace(owner="owner", name="repo", full_name="owner/repo"),
+        cfg=SimpleNamespace(allowed_github_logins=("trusted-user",)),
+        gh=SimpleNamespace(
+            view_issue=lambda *, number, include_comments=True: issue,
+            view_pr=lambda *, number, include_comments=True: pr,
+        ),
+        git=SimpleNamespace(current_branch=lambda *, cwd: "autocoder/issue-1-t"),
+    )
+    monkeypatch.setattr(runmod, "issue_worktree_dir", lambda repo, num: worktree)
+    ensured = runmod._ensure_worktree(rt=rt, issue_state=IssueState(branch="autocoder/issue-1-t"), issue=issue)
+    assert ensured == worktree
+    assert (worktree / ".autocoder" / "plan").is_dir()
+    assert (worktree / ".autocoder" / "artifacts").is_dir()
+
+    ctx_path = _prepare_trusted_thread_context(
+        rt=rt,
+        issue=issue,
+        pr=pr,
+        worktree_dir=worktree,
+        trusted_issue_body="initial",
+    )
+    payload = json.loads(ctx_path.read_text(encoding="utf-8"))
+    assert "title" not in payload["pr"]
+    assert "UNTRUSTED MUTABLE TITLE" not in ctx_path.read_text(encoding="utf-8")

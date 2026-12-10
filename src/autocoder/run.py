@@ -758,25 +758,22 @@ def _ensure_labels(*, rt: _Runtime) -> None:
     )
 
 
-def _issue_claimed_by_this_instance(*, rt: _Runtime, issue: IssueDetail) -> str | None:
+def _latest_valid_claim(*, rt: _Runtime, issue: IssueDetail) -> tuple[str, str] | None:
     """
-    If `issue` is claimed and the latest valid claim comment indicates this
-    instance id, return the claimed branch name. Otherwise return None.
+    Return `(instance_id_lower, branch)` for the latest valid allowlisted claim comment
+    matching this issue's branch prefix, sorted by `(created_at, id)`.
     """
-    if _LABEL_CLAIMED not in issue.labels:
-        return None
-
-    claims: list[tuple[str, str, str, str, str]] = []
+    prefix = f"autocoder/issue-{issue.number}-"
+    claims: list[tuple[str, str, str, str]] = []
     for c in issue.comments:
         # Never ingest or act on non-allowlisted user content.
         if not is_allowed_login(c.author, allowed_logins=_cfg_allowed_logins(rt.cfg)):
             continue
         info = parse_claim_comment(c.body or "")
-        if not info or not info.branch.startswith(f"autocoder/issue-{issue.number}-"):
+        if not info or not info.branch.startswith(prefix):
             continue
         claims.append(
             (
-                c.updated_at or "",
                 c.created_at or "",
                 c.id or "",
                 info.instance_id.strip().lower(),
@@ -787,9 +784,29 @@ def _issue_claimed_by_this_instance(*, rt: _Runtime, issue: IssueDetail) -> str 
     if not claims:
         return None
 
-    claims.sort(key=lambda row: (row[0], row[1], row[2]))
-    _updated_at, _created_at, _id, claim_instance_id, claim_branch = claims[-1]
-    if claim_instance_id != (rt.instance_id or "").strip().lower():
+    claims.sort(key=lambda row: (row[0], row[1]))
+    _created_at, _id, claim_instance_id, claim_branch = claims[-1]
+    return claim_instance_id, claim_branch
+
+
+def _issue_claimed_by_this_instance(
+    *,
+    rt: _Runtime,
+    issue: IssueDetail,
+    require_label: bool = True,
+) -> str | None:
+    """
+    If `issue` is claimed and the latest valid claim comment indicates this
+    instance id, return the claimed branch name. Otherwise return None.
+    """
+    if require_label and _LABEL_CLAIMED not in issue.labels:
+        return None
+
+    latest = _latest_valid_claim(rt=rt, issue=issue)
+    if latest is None:
+        return None
+    claim_instance_id, claim_branch = latest
+    if claim_instance_id != (getattr(rt, "instance_id", "") or "").strip().lower():
         return None
     return claim_branch
 
@@ -820,6 +837,8 @@ def _ensure_worktree(*, rt: _Runtime, issue_state: IssueState, issue: IssueDetai
     if worktree_dir.exists():
         # Never adopt a branch selected by the worker process.
         rt.git.current_branch(cwd=worktree_dir)
+        _ensure_worktree_autocoder_dir(worktree_dir=worktree_dir, subdir="artifacts")
+        _ensure_worktree_autocoder_dir(worktree_dir=worktree_dir, subdir="plan")
         return worktree_dir
 
     rt.git.worktree_add(
@@ -864,8 +883,27 @@ def _pr_adoption_problem(pr, *, rt, issue_state: IssueState, issue_number: int, 
     return "author does not match issue author"
 
 
-def _find_or_adopt_pr(*, rt: _Runtime, issue_state: IssueState, issue_number: int,
-                      issue_author: str) -> PullRequestDetail | None:
+def _is_pr_not_found_error(exc: CommandError) -> bool:
+    text = f"{exc.result.stderr}\n{exc.result.stdout}".lower()
+    return any(
+        marker in text
+        for marker in (
+            "could not resolve to a pullrequest",
+            "no pull requests found",
+            "http 404",
+            "not found",
+        )
+    )
+
+
+def _find_or_adopt_pr(
+    *,
+    rt: _Runtime,
+    issue_state: IssueState,
+    issue_number: int,
+    issue_author: str,
+    force_body_search: bool = False,
+) -> PullRequestDetail | None:
     conflicts: set[int] = set()
 
     def eligible(pr):
@@ -885,15 +923,18 @@ def _find_or_adopt_pr(*, rt: _Runtime, issue_state: IssueState, issue_number: in
     if issue_state.pr is not None:
         try:
             pr = rt.gh.view_pr(number=issue_state.pr, include_comments=False)
-        except CommandError:
-            issue_state.pr = None
+        except CommandError as exc:
+            if _is_pr_not_found_error(exc):
+                issue_state.pr = None
+            else:
+                raise
         else:
             if eligible(pr):
                 return adopt(pr)
             issue_state.pr = None
             if conflicts:
                 _notice_once(rt=rt, issue_state=issue_state, issue_number=issue_number,
-                             key=f"author:{pr.number}", body=f"PR #{pr.number} author does not match issue author.")
+                             key=f"authors:{pr.number}", body=f"PR #{pr.number} author does not match issue author.")
             return None
     if not issue_state.branch:
         return None
@@ -906,7 +947,7 @@ def _find_or_adopt_pr(*, rt: _Runtime, issue_state: IssueState, issue_number: in
         pr = rt.gh.view_pr(number=summary.number, include_comments=False)
         if eligible(pr):
             candidates.append(pr)
-    if not candidates and not issue_state.pr_search_done:
+    if not candidates and (force_body_search or not issue_state.pr_search_done):
         found = rt.gh.search_open_prs_by_body_snippet(
             query=f'"Fixes #{issue_number}" author:{issue_author}', limit=100)
         issue_state.pr_search_done = True
@@ -916,6 +957,14 @@ def _find_or_adopt_pr(*, rt: _Runtime, issue_state: IssueState, issue_number: in
             pr = rt.gh.view_pr(number=summary.number, include_comments=False)
             if eligible(pr) and re.search(rf"(?im)\b(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\s+#{issue_number}\b", pr.body):
                 candidates.append(pr)
+    # Prefer OPEN PRs over historical CLOSED/MERGED PRs on the same branch.
+    open_candidates = [pr for pr in candidates if pr.state.upper() == "OPEN"]
+    if open_candidates:
+        candidates = open_candidates
+    else:
+        merged_candidates = [pr for pr in candidates if pr.merged_at or pr.state.upper() == "MERGED"]
+        if merged_candidates:
+            candidates = merged_candidates
     if len(candidates) <= 1 and not conflicts and issue_state.last_notice and issue_state.last_notice.startswith(("multiple:", "authors:")):
         issue_state.last_notice = None
     if len(candidates) == 1:
@@ -1033,12 +1082,57 @@ def _local_recovery_needed(*, rt: _Runtime, issue_number: int) -> bool:
         return False
 
 
-def _merge_default_branch(*, rt: _Runtime, issue_number: int, worktree_dir: Path, default_ref: str) -> None:
+def _sync_remote_issue_branch(
+    *,
+    rt: _Runtime,
+    issue_number: int,
+    worktree_dir: Path,
+    branch: str,
+) -> bool:
+    """
+    Merge newer commits from `origin/<branch>` into the checked-out issue branch when clean.
+
+    Return False if the merge stopped on conflicts (leaving them for Codex to resolve).
+    """
+    if not branch:
+        return True
+    if rt.git.has_in_progress_operation(cwd=worktree_dir) or rt.git.status_porcelain(cwd=worktree_dir).strip():
+        return True
+    if not rt.git.remote_branch_exists(cwd=rt.managed_dir, remote="origin", branch=branch):
+        return True
+    remote_ref = f"origin/{branch}"
+    if rt.git.is_ancestor(cwd=worktree_dir, ancestor=remote_ref, descendant="HEAD"):
+        return True
+    clean = rt.git.merge(cwd=worktree_dir, ref=remote_ref)
+    _log(
+        "merged remote issue branch" if clean else "remote issue branch merge has conflicts for codex",
+        issue=issue_number,
+        remote_ref=remote_ref,
+    )
+    return clean
+
+
+def _merge_default_branch(
+    *,
+    rt: _Runtime,
+    issue_number: int,
+    worktree_dir: Path,
+    default_ref: str,
+    expected_branch: str | None = None,
+) -> None:
     """
     Merge the default branch outside the Codex sandbox, which cannot write Git metadata.
 
     Conflicts stay in the worktree for Codex to resolve; autocoder commits the merge after `ready`.
     """
+    if expected_branch is not None:
+        current = rt.git.current_branch(cwd=worktree_dir)
+        if current != expected_branch:
+            raise RuntimeError(
+                "worktree is on an unexpected branch "
+                f"({current!r} != {expected_branch!r}); "
+                "restore the issue branch and reply retrigger"
+            )
     if rt.git.has_in_progress_operation(cwd=worktree_dir) or rt.git.status_porcelain(cwd=worktree_dir).strip():
         return
     if rt.git.is_ancestor(cwd=worktree_dir, ancestor=default_ref, descendant="HEAD"):
@@ -1271,7 +1365,6 @@ def _prepare_trusted_thread_context(
         payload["pr"] = {
             "number": pr_full.number,
             "url": pr_full.url,
-            "title": pr_full.title,
             "author": normalize_login(pr_full.author),
             "state": pr_full.state,
             "context_complete": pr_context_complete,
@@ -1780,9 +1873,14 @@ def _maybe_run_codex(
 
     # Ensure PR exists.
     if issue_state.pr is None:
-        adopted = _find_or_adopt_pr(rt=rt, issue_state=issue_state, issue_number=issue.number,
-                                   issue_author=issue.author)
-        if adopted is None and issue_state.last_notice and issue_state.last_notice.startswith("multiple:"):
+        adopted = _find_or_adopt_pr(
+            rt=rt,
+            issue_state=issue_state,
+            issue_number=issue.number,
+            issue_author=issue.author,
+            force_body_search=True,
+        )
+        if adopted is None and (issue_state.last_notice or "").startswith(("multiple:", "authors:")):
             return
         if adopted is None:
             try:
@@ -1793,22 +1891,46 @@ def _maybe_run_codex(
                     head=issue_state.branch or "",
                 )
             except CommandError as e:
+                issue_state.run_failed = True
                 _log_exception("unable to create PR", e, repo=rt.repo.full_name, issue=issue.number, branch=issue_state.branch)
-                body_md = (out.issue_comment_markdown or "").strip()
-                if not body_md:
-                    body_md = "\n".join(
-                        [
-                            "run complete (unable to open PR automatically).",
-                            "",
-                            "context:",
-                            f"- branch: {issue_state.branch or '(unknown)'}",
-                            "- pr: (none; failed to create)",
-                            "",
-                            "next:",
-                            "- if you want a PR, ensure this branch has commits not on the default branch, then retry",
-                        ]
-                    )
-                rt.gh.issue_comment(number=issue.number, body=_wrap_comment(body_md, redactions=redactions))
+                err_summary = _truncate((e.result.stderr or e.result.stdout or "").strip(), limit=300)
+                details = [
+                    f"- returncode: {e.result.returncode}",
+                    f"- cmd: `{_format_command_for_log(e.result.args)}`",
+                ]
+                if err_summary:
+                    details.append(f"- stderr: `{err_summary}`")
+                body_parts = [
+                    "unable to open PR automatically after pushing branch.",
+                    "",
+                    "context:",
+                    f"- branch: {issue_state.branch or '(unknown)'}",
+                    "- pr: (none; failed to create)",
+                    "",
+                    "details:",
+                    *details,
+                    "",
+                    "what happens next:",
+                    "- fix the GitHub/PR issue (or open the PR manually) and reply `retrigger` (issue author only)",
+                ]
+                if (out.issue_comment_markdown or "").strip():
+                    body_parts.extend(["", "codex summary:", out.issue_comment_markdown.strip()])
+                rt.gh.issue_comment(
+                    number=issue.number,
+                    body=_wrap_comment(
+                        "\n".join(body_parts),
+                        mentions=filter_allowed_logins(
+                            [issue.author, *rt.cfg.mentions],
+                            allowed_logins=_cfg_allowed_logins(rt.cfg),
+                        ),
+                        redactions=redactions,
+                    ),
+                )
+                if _LABEL_NEEDS_INFO not in issue.labels:
+                    try:
+                        rt.gh.issue_add_labels(number=issue.number, labels=[_LABEL_NEEDS_INFO])
+                    except CommandError:
+                        pass
                 return
 
             issue_state.pr = created.number
@@ -2029,13 +2151,26 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
                 continue
 
             if _LABEL_CLAIMED not in issue_meta.labels:
-                # Ownership is driven by `autocoder` label + local state; keep the lock label present to
-                # reduce collisions, but do not treat human edits to `autocoder:claimed` as a stop signal.
-                _log("owned issue missing claimed label; re-adding", level="warn", issue=issue_meta.number)
-                try:
-                    rt.gh.issue_add_labels(number=issue_meta.number, labels=[_LABEL_CLAIMED])
-                except CommandError:
-                    pass
+                # Re-add `autocoder:claimed` only after confirming this instance still owns the latest claim.
+                claim_check = rt.gh.view_issue(number=issue_meta.number, include_comments=True)
+                latest_claim = _latest_valid_claim(rt=rt, issue=claim_check)
+                my_id = (getattr(rt, "instance_id", "") or "").strip().lower()
+                if latest_claim is not None and latest_claim[0] != my_id:
+                    _log(
+                        "owned issue claimed by another instance; stopping local work",
+                        level="warn",
+                        issue=issue_meta.number,
+                    )
+                    _cleanup_local(rt=rt, issue_number=issue_number, issue_state=issue_state)
+                    state.issues.pop(issue_number, None)
+                    cleaned_up += 1
+                    continue
+                if latest_claim is not None and latest_claim[0] == my_id:
+                    _log("owned issue missing claimed label; re-adding", level="warn", issue=issue_meta.number)
+                    try:
+                        rt.gh.issue_add_labels(number=issue_meta.number, labels=[_LABEL_CLAIMED])
+                    except CommandError:
+                        pass
 
             pr_meta = _find_or_adopt_pr(
                 rt=rt,
@@ -2043,6 +2178,13 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
                 issue_number=issue_meta.number,
                 issue_author=issue_meta.author,
             )
+            if pr_meta is None and (issue_state.last_notice or "").startswith(("multiple:", "authors:")):
+                _log(
+                    "waiting for human clarification on PR ambiguity",
+                    issue=issue_meta.number,
+                    notice=issue_state.last_notice,
+                )
+                continue
             if pr_meta is not None and pr_meta.merged_at:
                 _log("PR merged for issue; cleaning up", issue=issue_meta.number, pr=pr_meta.number)
                 if issue_meta.state == "OPEN":
@@ -2217,9 +2359,9 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
                 )
 
             claim_context = rt.gh.view_issue(number=issue_number, include_comments=True)
-            has_claim = any(parse_claim_comment(c.body) and is_allowed_login(c.author, allowed_logins=_cfg_allowed_logins(rt.cfg))
-                            for c in claim_context.comments)
-            if has_claim and not _issue_claimed_by_this_instance(rt=rt, issue=claim_context):
+            latest_claim = _latest_valid_claim(rt=rt, issue=claim_context)
+            my_id = (getattr(rt, "instance_id", "") or "").strip().lower()
+            if latest_claim is not None and latest_claim[0] != my_id:
                 _cleanup_local(rt=rt, issue_number=issue_number, issue_state=issue_state)
                 state.issues.pop(issue_number, None)
                 continue
@@ -2250,8 +2392,27 @@ def _run_one_iteration(*, rt: _Runtime, state: RepoState) -> None:
                 # Each new run reports its own failure; only polls without new input stay quiet.
                 if issue_state.last_notice == "run-failed":
                     issue_state.last_notice = None
-                _merge_default_branch(rt=rt, issue_number=issue_full.number, worktree_dir=worktree_dir,
-                                      default_ref=default_ref)
+                current_branch = rt.git.current_branch(cwd=worktree_dir)
+                if not issue_state.branch or current_branch != issue_state.branch:
+                    raise RuntimeError(
+                        "worktree is on an unexpected branch "
+                        f"({current_branch!r} != {issue_state.branch!r}); "
+                        "restore the issue branch and reply retrigger"
+                    )
+                remote_sync_clean = _sync_remote_issue_branch(
+                    rt=rt,
+                    issue_number=issue_full.number,
+                    worktree_dir=worktree_dir,
+                    branch=issue_state.branch,
+                )
+                if remote_sync_clean:
+                    _merge_default_branch(
+                        rt=rt,
+                        issue_number=issue_full.number,
+                        worktree_dir=worktree_dir,
+                        default_ref=default_ref,
+                        expected_branch=issue_state.branch,
+                    )
                 _maybe_run_codex(
                     rt=rt,
                     issue_state=issue_state,
