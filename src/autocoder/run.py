@@ -19,7 +19,7 @@ from .attachments import (
     is_allowed_attachment_url,
 )
 from .claim import AUTOCODER_COMMENT_PREFIX, parse_claim_comment
-from .codex import CodexClient
+from .codex import CodexClient, CodexOutputError
 from .config import Config, load_config
 from .gh import GhClient, IssueDetail, IssueSummary, LabelDef, PullRequestDetail
 from .git import GitClient, ensure_local_excludes, ensure_worktree_env
@@ -761,10 +761,23 @@ def _ensure_worktree(*, rt: _Runtime, issue_state: IssueState, issue: IssueDetai
     return worktree_dir
 
 
-def _notice_once(*, rt, issue_state: IssueState, issue_number: int, key: str, body: str) -> None:
+def _notice_once(
+    *,
+    rt,
+    issue_state: IssueState,
+    issue_number: int,
+    key: str,
+    body: str,
+    mentions: Iterable[str] = (),
+    redactions: Iterable[str] | None = None,
+) -> None:
     if issue_state.last_notice == key:
         return
-    rt.gh.issue_comment(number=issue_number, body=_wrap_comment(body, redactions=_comment_redactions(rt=rt)))
+    effective_redactions = _comment_redactions(rt=rt) if redactions is None else redactions
+    rt.gh.issue_comment(
+        number=issue_number,
+        body=_wrap_comment(body, mentions=mentions, redactions=effective_redactions),
+    )
     issue_state.last_notice = key
 
 
@@ -1573,13 +1586,27 @@ def _maybe_run_codex(
         trigger_items = [f"- {r}" for r in trigger_reasons]
         pr_line = f"- pr: #{pr.number} ({pr.url})" if pr is not None else "- pr: (none)"
         err_type = type(e).__name__
-        err_details: list[str] = [f"- error: `{err_type}`"]
-        if isinstance(e, CommandTimeout):
+        err_details: list[str] = [
+            f"- error: `{err_type}`",
+            f"- duration_s: {round(dt, 1)}",
+            "- local log: .autocoder/plan/codex-run.log",
+        ]
+        if isinstance(e, CodexOutputError):
+            msg = (str(e).strip() or "").replace("\n", " ")
+            if msg:
+                err_details.append(f"- message: `{_truncate(msg, limit=300)}`")
+            err_details.append(
+                "- hint: codex exited without valid structured output; inspect `.autocoder/plan/codex-run.log` locally and retry"
+            )
+        elif isinstance(e, CommandTimeout):
             err_details.append(f"- timeout_s: {e.timeout_s}")
             err_details.append("- hint: increase `AUTOCODER_CODEX_TIMEOUT_S` if codex runs need more time (default 36000s / 10h)")
         elif isinstance(e, CommandError):
             err_details.append(f"- returncode: {e.result.returncode}")
             err_details.append(f"- cmd: `{_format_command_for_log(e.result.args)}`")
+            err_details.append(
+                "- hint: inspect `.autocoder/plan/codex-run.log` locally for command diagnostics"
+            )
         else:
             msg = (str(e).strip() or "").replace("\n", " ")
             if msg:
@@ -2384,9 +2411,39 @@ def _process_owned_issue(
     except Exception as exc:
         issue_state.run_failed = True
         _log_exception("post-Codex action failed", exc, issue=issue_full.number)
+        summary = (str(exc).splitlines() or ["unknown error"])[0][:300]
+        pr_line = (
+            f"- pr: #{pr_meta.number} ({pr_meta.url})"
+            if pr_meta is not None
+            else (f"- pr: #{issue_state.pr}" if issue_state.pr is not None else "- pr: (none)")
+        )
+        failure_body = _format_status_comment(
+            headline=f"run failed: {type(exc).__name__}: {summary}",
+            branch=issue_state.branch,
+            pr_line=pr_line,
+            sections=[
+                (
+                    "what happens next",
+                    [
+                        "- Reply `retrigger` to retry (issue author only)",
+                    ],
+                ),
+            ],
+        )
+        mentions = filter_allowed_logins(
+            [issue_full.author, *getattr(rt.cfg, "mentions", ())],
+            allowed_logins=_cfg_allowed_logins(rt.cfg),
+        )
         try:
-            _notice_once(rt=rt, issue_state=issue_state, issue_number=issue_full.number,
-                         key="run-failed", body=f"run failed: {type(exc).__name__}: {(str(exc).splitlines() or ['unknown error'])[0][:300]}. Reply `retrigger` to retry.")
+            _notice_once(
+                rt=rt,
+                issue_state=issue_state,
+                issue_number=issue_full.number,
+                key="run-failed",
+                body=failure_body,
+                mentions=mentions,
+                redactions=_comment_redactions(rt=rt, worktree_dir=worktree_dir),
+            )
         except Exception:
             pass
         try:

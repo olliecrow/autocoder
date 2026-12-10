@@ -159,3 +159,63 @@ def test_runner_stops_whole_group_gracefully(tmp_path, stop):
         signal.signal(signal.SIGALRM, previous)
     assert not lock.exists()
     assert _process_ends(int(child_pid.read_text()))
+
+
+def test_parse_codex_output_rejects_malformed_and_invalid_payloads(tmp_path: Path) -> None:
+    from autocoder.codex import CodexOutputError, _parse_codex_output
+
+    missing = tmp_path / "missing.json"
+    with pytest.raises(CodexOutputError, match="could not be read"):
+        _parse_codex_output(missing)
+
+    empty = tmp_path / "empty.json"
+    empty.write_text("   \n", encoding="utf-8")
+    with pytest.raises(CodexOutputError, match="empty"):
+        _parse_codex_output(empty)
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(CodexOutputError, match="not valid JSON"):
+        _parse_codex_output(bad_json)
+
+    not_dict = tmp_path / "list.json"
+    not_dict.write_text('["ready"]', encoding="utf-8")
+    with pytest.raises(CodexOutputError, match="JSON object"):
+        _parse_codex_output(not_dict)
+
+    base_payload: dict[str, object] = {
+        "decision": "ready",
+        "issue_comment_markdown": "done",
+        "pr_comment_markdown": None,
+        "pr_title": "title",
+        "pr_body_markdown": "body",
+        "commit_message": "msg",
+        "tests_ran": ["pytest"],
+    }
+
+    bad_decision = dict(base_payload, decision="ship_it")
+    p = tmp_path / "payload.json"
+    p.write_text(json.dumps(bad_decision), encoding="utf-8")
+    with pytest.raises(CodexOutputError, match="decision"):
+        _parse_codex_output(p)
+
+    bad_nullable = dict(base_payload, pr_title=123)
+    p.write_text(json.dumps(bad_nullable), encoding="utf-8")
+    with pytest.raises(CodexOutputError, match="pr_title"):
+        _parse_codex_output(p)
+
+    missing_field = dict(base_payload)
+    missing_field.pop("commit_message")
+    p.write_text(json.dumps(missing_field), encoding="utf-8")
+    with pytest.raises(CodexOutputError, match="commit_message"):
+        _parse_codex_output(p)
+
+    bad_tests_type = dict(base_payload, tests_ran="pytest")
+    p.write_text(json.dumps(bad_tests_type), encoding="utf-8")
+    with pytest.raises(CodexOutputError, match="tests_ran"):
+        _parse_codex_output(p)
+
+    bad_tests_item = dict(base_payload, tests_ran=["pytest", 42])
+    p.write_text(json.dumps(bad_tests_item), encoding="utf-8")
+    with pytest.raises(CodexOutputError, match="tests_ran"):
+        _parse_codex_output(p)

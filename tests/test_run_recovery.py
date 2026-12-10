@@ -1227,3 +1227,59 @@ def test_post_run_cursor_fixes_default_sha_new_pr_midrun_comment_and_run_failed_
     assert state3.issues[1].last_seen_issue_updated_at == "2026-02-13T00:05:00Z"
     assert state3.issues[1].run_failed is True
     assert full_fetches["count"] == 1
+
+
+def test_post_codex_failure_comment_is_structured_redacted_and_mentions_allowlisted(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    branch = "autocoder/issue-1-test"
+    issue = IssueDetail(
+        1,
+        "t",
+        "https://example.test/issues/1",
+        "OPEN",
+        "2026-02-13T00:00:00Z",
+        "trusted-user",
+        "work",
+        ("autocoder", "autocoder:claimed"),
+        (),
+    )
+    gh = _GhStub(issue=issue)
+    gh.issue_add_labels = lambda **kwargs: None
+    git = _GitStub(default_sha="base", branch=branch, dirty_status="")
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    monkeypatch.setattr(runmod, "issue_worktree_dir", lambda *args: worktree)
+    monkeypatch.setattr(runmod, "_ensure_worktree", lambda **kwargs: worktree)
+
+    def _boom(**kwargs):
+        raise RuntimeError(f"failed inside {worktree} and {managed}")
+
+    monkeypatch.setattr(runmod, "_maybe_run_codex", _boom)
+
+    rt = SimpleNamespace(
+        repo=SimpleNamespace(owner="owner", name="repo", full_name="owner/repo"),
+        cfg=SimpleNamespace(allowed_github_logins=("trusted-user", "reviewer"), mentions=("reviewer", "outsider")),
+        instance_id="inst",
+        managed_dir=managed,
+        default_branch="main",
+        gh=gh,
+        git=git,
+    )
+    state = RepoState(issues={1: IssueState(branch=branch)})
+
+    runmod._run_one_iteration(rt=rt, state=state)
+
+    assert len(gh.issue_comments) == 1
+    body = gh.issue_comments[0][1]
+    assert "@trusted-user @reviewer" in body
+    assert "@outsider" not in body
+    after_mentions = body.split("\n\n", 2)[2]
+    assert after_mentions.splitlines()[0].startswith("run failed: RuntimeError:")
+    assert "context:\n- branch: autocoder/issue-1-test\n- pr: (none)" in body
+    assert "what happens next:\n- Reply `retrigger` to retry" in body
+    assert str(worktree) not in body
+    assert str(managed) not in body

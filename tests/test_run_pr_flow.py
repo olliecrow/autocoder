@@ -1871,3 +1871,82 @@ def test_maybe_run_codex_fetches_view_pr_once_and_skips_redundant_edit_pr_after_
     assert state2.pr == 12
     assert len(pr_comments) == 1
     assert load_secret_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("exc_kind", "expected_hint"),
+    [
+        ("output", "valid structured output"),
+        ("timeout", "AUTOCODER_CODEX_TIMEOUT_S"),
+        ("command", "command diagnostics"),
+    ],
+)
+def test_maybe_run_codex_failure_comment_includes_duration_relative_log_and_distinct_hints(
+    tmp_path: Path,
+    exc_kind: str,
+    expected_hint: str,
+) -> None:
+    from autocoder._runner import CmdResult, CommandError, CommandTimeout
+    from autocoder.codex import CodexOutputError
+
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    (worktree / ".autocoder" / "plan").mkdir(parents=True)
+    secret_log_line = "DO_NOT_COPY_THIS_LOG_LINE_TO_GITHUB"
+    (worktree / ".autocoder" / "plan" / "codex-run.log").write_text(secret_log_line + "\n", encoding="utf-8")
+
+    issue = IssueDetail(
+        number=1,
+        title="t",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        body="work",
+        labels=("autocoder", "autocoder:claimed"),
+        comments=(),
+    )
+
+    if exc_kind == "output":
+        err: Exception = CodexOutputError("codex output file is empty")
+    elif exc_kind == "timeout":
+        err = CommandTimeout(argv=["codex", "exec"], timeout_s=60.0)
+    else:
+        err = CommandError(result=CmdResult(args=["codex", "exec"], returncode=1, stdout="", stderr="boom"))
+
+    class _FailingCodex:
+        def run_exec(self, **kwargs):
+            raise err
+
+    gh = _GhStub()
+    gh.issue_add_labels = lambda **kwargs: None
+    rt = SimpleNamespace(
+        repo=SimpleNamespace(host="github.com", full_name="owner/repo"),
+        cfg=SimpleNamespace(mentions=(), allowed_github_logins=("trusted-user",)),
+        default_branch="main",
+        managed_dir=tmp_path / "managed",
+        state_path=tmp_path / "state.json",
+        git=_GitStub(base_sha="base", head_sha="head"),
+        gh=gh,
+        codex=_FailingCodex(),
+    )
+    st = IssueState(branch="autocoder/issue-1-t", pr=None)
+
+    _maybe_run_codex(
+        rt=rt,
+        issue_state=st,
+        issue=issue,
+        pr=None,
+        worktree_dir=worktree,
+        trigger_reasons=("issue_updated",),
+        issue_has_comments=True,
+    )
+
+    assert st.run_failed is True
+    assert len(gh.issue_comments) == 1
+    body = gh.issue_comments[0][1]
+    assert "- duration_s: " in body
+    assert "- local log: .autocoder/plan/codex-run.log" in body
+    assert expected_hint in body
+    assert secret_log_line not in body
+    assert str(worktree) not in body
