@@ -2337,6 +2337,20 @@ def _process_owned_issue(
         _cleanup_local(rt=rt, issue_number=issue_number, issue_state=issue_state)
         state.issues.pop(issue_number, None)
         return "idle"
+    if issue_digest_cur is None:
+        issue_digest_cur = _trusted_issue_activity_digest(
+            issue=issue_full,
+            allowed_logins=_cfg_allowed_logins(rt.cfg),
+            trusted_issue_body=issue_state.trusted_issue_body,
+        )
+    if pr_meta is not None and pr_digest_cur is None:
+        if prefetched_pr_full is None:
+            prefetched_pr_full = rt.gh.view_pr(number=pr_meta.number, include_comments=True)
+        pr_digest_cur = _trusted_pr_activity_digest(
+            issue_author=issue_full.author,
+            pr=prefetched_pr_full,
+            allowed_logins=_cfg_allowed_logins(rt.cfg),
+        )
     worktree_dir = _ensure_worktree(rt=rt, issue_state=issue_state, issue=issue_full)
     _log(
         "triggering codex",
@@ -2657,30 +2671,34 @@ def run_session(*, repo_ssh_url: str) -> int:
                     "instance_id": inst,
                 },
             )
+        except KeyboardInterrupt:
+            _log("interrupted during startup; exiting")
+            return 130
         except RuntimeError as e:
             _log_exception("unable to acquire session lock", e, repo=repo.full_name)
             return 2
 
-        _log("session lock acquired", repo=repo.full_name, lock_path=lock_path)
-        git = GitClient(runner=runner)
-        gh = GhClient(runner=runner, repo=repo.full_name,
-                      redact=lambda text: redact_for_repo(text, managed_dir=managed_dir))
-
-        rt = _Runtime(
-            repo=repo,
-            instance_id=inst,
-            cfg=cfg,
-            default_branch="",
-            managed_dir=managed_dir,
-            state_path=state_path,
-            runner=runner,
-            git=git,
-            gh=gh,
-            codex=codex,
-        )
-
         try:
             try:
+                _log("session lock acquired", repo=repo.full_name, lock_path=lock_path)
+                git = GitClient(runner=runner)
+                gh = GhClient(
+                    runner=runner,
+                    repo=repo.full_name,
+                    redact=lambda text: redact_for_repo(text, managed_dir=managed_dir),
+                )
+                rt = _Runtime(
+                    repo=repo,
+                    instance_id=inst,
+                    cfg=cfg,
+                    default_branch="",
+                    managed_dir=managed_dir,
+                    state_path=state_path,
+                    runner=runner,
+                    git=git,
+                    gh=gh,
+                    codex=codex,
+                )
                 state = load_repo_state(rt.state_path)
                 _ensure_managed_clone(rt=rt)
                 rt = replace(rt, default_branch=_discover_default_branch(rt=rt), gh_login=_resolve_gh_login(gh))

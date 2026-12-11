@@ -87,6 +87,11 @@ def test_cli_completion_prints_script(shell: str, capsys: pytest.CaptureFixture[
     assert "help:show help text" not in out
     assert 'commands="run doctor dry-run completion help"' not in out
     assert " help" not in out
+    if shell == "zsh":
+        assert "shift words" in out
+        assert "(( CURRENT-- ))" in out
+        assert "run)\n      _arguments '1:repository SSH URL:'" in out
+        assert "doctor|dry-run|status)\n      _arguments '--json[emit machine-readable JSON output]' '1:repository SSH URL:'" in out
 
 
 def test_parser_help_mentions_completion_install() -> None:

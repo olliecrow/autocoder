@@ -166,3 +166,55 @@ def test_ensure_worktree_env_copies_with_0600_and_skips_symlinks(tmp_path: Path)
     (wt_sym / ".env").symlink_to(outside)
     ensure_worktree_env(managed_clone_dir=managed, worktree_dir=wt_sym)
     assert outside.read_text(encoding="utf-8") == "keep\n"
+
+
+def test_status_porcelain_no_optional_locks_flag(tmp_path: Path) -> None:
+    runner = _StubRunner(lambda argv, cwd: CmdResult(args=argv, returncode=0, stdout="", stderr=""))
+    git = GitClient(runner=runner)
+
+    git.status_porcelain(cwd=tmp_path)
+    git.status_porcelain(cwd=tmp_path, no_optional_locks=True)
+
+    assert [argv for argv, _, _ in runner.calls] == [
+        ["git", "status", "--porcelain"],
+        ["git", "--no-optional-locks", "status", "--porcelain"],
+    ]
+
+
+def test_stream_blobs_batch_enforces_timeout_during_streaming(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+    import sys
+    import time
+
+    import autocoder.git as gitmod
+    from autocoder._runner import CommandTimeout
+
+    started_procs: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
+
+    def _stalling_popen(argv, **kwargs):  # type: ignore[no-untyped-def]
+        proc = real_popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            cwd=kwargs.get("cwd"),
+            stdin=kwargs.get("stdin"),
+            stdout=kwargs.get("stdout"),
+            stderr=kwargs.get("stderr"),
+            start_new_session=kwargs.get("start_new_session", False),
+        )
+        started_procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(gitmod, "_LOCAL_GIT_TIMEOUT_S", 0.15)
+    monkeypatch.setattr(gitmod.subprocess, "Popen", _stalling_popen)
+
+    git = GitClient(runner=_StubRunner(lambda argv, cwd: CmdResult(args=argv, returncode=0, stdout="", stderr="")))
+    t0 = time.monotonic()
+    with pytest.raises(CommandTimeout) as exc_info:
+        list(git._stream_blobs_batch(cwd=tmp_path, blob_ids=["deadbeef" * 5]))
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 3.0
+    assert exc_info.value.argv == ["git", "cat-file", "--batch"]
+    assert exc_info.value.timeout_s == 0.15
+    assert len(started_procs) == 1
+    assert started_procs[0].poll() is not None

@@ -176,3 +176,42 @@ def test_run_session_runs_iteration_persists_state_and_exits_130_on_sleep_interr
     assert iterations == 1
     assert released is True
     assert (tmp_path / "state" / "state.json").exists()
+
+
+def test_run_session_releases_lock_on_interrupt_immediately_after_lock_acquire(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import signal
+
+    released = False
+
+    class _Lock:
+        def release(self) -> None:
+            nonlocal released
+            released = True
+
+    sentinel_prev = object()
+    signal_calls: list[tuple[int, object]] = []
+
+    def _fake_signal(sig: int, handler: object) -> object:
+        signal_calls.append((sig, handler))
+        return sentinel_prev
+
+    monkeypatch.setattr(run.signal, "signal", _fake_signal)
+    monkeypatch.setattr(run, "ensure_instance_id", lambda path: "instance-id")
+    monkeypatch.setattr(
+        run,
+        "load_config",
+        lambda **kwargs: SimpleNamespace(allowed_github_logins=("trusted-user",), mentions=(), codex_sandbox="workspace-write"),
+    )
+    monkeypatch.setattr(run, "managed_clone_dir", lambda repo: tmp_path / "repo")
+    monkeypatch.setattr(run, "repo_state_dir", lambda repo: tmp_path / "state")
+    monkeypatch.setattr(run, "acquire_session_lock", lambda **kwargs: _Lock())
+    monkeypatch.setattr(run, "GitClient", lambda **kwargs: (_ for _ in ()).throw(KeyboardInterrupt))
+
+    rc = run.run_session(repo_ssh_url="git@github.com:owner/repo.git")
+
+    assert rc == 130
+    assert released is True
+    assert signal_calls[1] == (signal.SIGTERM, sentinel_prev)

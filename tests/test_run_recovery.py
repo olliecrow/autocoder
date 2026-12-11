@@ -1283,3 +1283,257 @@ def test_post_codex_failure_comment_is_structured_redacted_and_mentions_allowlis
     assert "what happens next:\n- Reply `retrigger` to retry" in body
     assert str(worktree) not in body
     assert str(managed) not in body
+
+
+def test_null_issue_digest_default_sync_does_not_swallow_mid_run_author_comment(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from dataclasses import replace
+
+    branch = "autocoder/issue-1-test"
+    issue_before = IssueDetail(
+        number=1,
+        title="t",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        body="initial work",
+        labels=("autocoder", "autocoder:claimed"),
+        comments=(),
+    )
+    mid_run_comment = IssueComment(
+        id="c-mid",
+        author="trusted-user",
+        body="please also add tests",
+        created_at="2026-02-13T00:05:00Z",
+        updated_at="2026-02-13T00:05:00Z",
+        url="https://example.test/issues/1#issuecomment-c-mid",
+    )
+    issue_after = replace(
+        issue_before,
+        updated_at="2026-02-13T00:05:00Z",
+        comments=(mid_run_comment,),
+    )
+
+    gh = _GhStub(issue=issue_before)
+
+    class _SyncGit(_GitStub):
+        def __init__(self) -> None:
+            super().__init__(default_sha="sha-new", branch=branch, dirty_status="")
+            self.synced = False
+
+        def is_ancestor(self, *, cwd: Path, ancestor: str, descendant: str) -> bool:
+            return self.synced
+
+        def merge(self, *, cwd: Path, ref: str) -> bool:
+            self.synced = True
+            return True
+
+    git = _SyncGit()
+    worktree = tmp_path / "worktrees" / "issue-1"
+    worktree.mkdir(parents=True)
+    monkeypatch.setattr(runmod, "issue_worktree_dir", lambda repo, issue_number: worktree)
+    monkeypatch.setattr(runmod, "_ensure_worktree", lambda **kwargs: worktree)
+
+    triggers: list[tuple[str, ...]] = []
+
+    def _fake_maybe_run_codex(**kwargs) -> None:
+        triggers.append(kwargs["trigger_reasons"])
+        if len(triggers) == 1:
+            gh._issue = issue_after
+
+    monkeypatch.setattr(runmod, "_maybe_run_codex", _fake_maybe_run_codex)
+
+    state = RepoState(
+        issues={
+            1: IssueState(
+                branch=branch,
+                pr=None,
+                trusted_issue_body="initial work",
+                last_seen_issue_updated_at=issue_before.updated_at,
+                last_seen_pr_updated_at=None,
+                last_seen_default_branch_sha="sha-old",
+                last_seen_allowed_issue_digest=None,
+                last_seen_allowed_pr_digest=None,
+            )
+        }
+    )
+
+    rt = _iteration_runtime(tmp_path, gh, git)
+    runmod._run_one_iteration(rt=rt, state=state)
+
+    expected_pre_digest = issue_allowed_human_activity_digest(
+        issue_author="trusted-user",
+        allowed_logins=ALLOWED,
+        trusted_issue_body="initial work",
+        comments=[],
+    )
+    assert triggers == [("default_branch_advanced",)]
+    assert state.issues[1].last_seen_issue_updated_at == issue_before.updated_at
+    assert state.issues[1].last_seen_allowed_issue_digest == expected_pre_digest
+
+    runmod._run_one_iteration(rt=rt, state=state)
+
+    assert triggers == [("default_branch_advanced",), ("issue_updated",)]
+    assert state.issues[1].last_seen_issue_updated_at == issue_after.updated_at
+
+
+def test_null_pr_digest_default_sync_detects_mid_run_pr_comment_and_avoids_spurious_rerun(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from dataclasses import replace
+
+    from autocoder.gh import PullRequestComment, PullRequestDetail
+    from autocoder.security import pr_allowed_human_activity_digest
+
+    branch = "autocoder/issue-1-test"
+    issue = IssueDetail(
+        number=1,
+        title="t",
+        url="https://example.test/issues/1",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        body="initial work",
+        labels=("autocoder", "autocoder:claimed"),
+        comments=(),
+    )
+    old_pr_comment = PullRequestComment(
+        id="pc1",
+        author="trusted-user",
+        body="earlier PR note",
+        created_at="2026-02-12T23:00:00Z",
+        updated_at="2026-02-12T23:00:00Z",
+        url="https://example.test/pull/77#issuecomment-pc1",
+    )
+    new_pr_comment = PullRequestComment(
+        id="pc2",
+        author="trusted-user",
+        body="mid-run PR feedback",
+        created_at="2026-02-13T00:05:00Z",
+        updated_at="2026-02-13T00:05:00Z",
+        url="https://example.test/pull/77#issuecomment-pc2",
+    )
+    pr_before = PullRequestDetail(
+        number=77,
+        title="PR",
+        url="https://example.test/pull/77",
+        state="OPEN",
+        updated_at="2026-02-13T00:00:00Z",
+        author="trusted-user",
+        head_ref_name=branch,
+        base_ref_name="main",
+        is_cross_repository=False,
+        merged_at=None,
+        body="Fixes #1",
+        comments=(old_pr_comment,),
+        reviews=(),
+        review_comments=(),
+    )
+    pr_with_mid_run_comment = replace(
+        pr_before,
+        updated_at="2026-02-13T00:05:00Z",
+        comments=(old_pr_comment, new_pr_comment),
+    )
+
+    class _SyncGit(_GitStub):
+        def __init__(self) -> None:
+            super().__init__(default_sha="sha-new", branch=branch, dirty_status="")
+            self.synced = False
+
+        def is_ancestor(self, *, cwd: Path, ancestor: str, descendant: str) -> bool:
+            return self.synced
+
+        def merge(self, *, cwd: Path, ref: str) -> bool:
+            self.synced = True
+            return True
+
+    worktree = tmp_path / "worktrees" / "issue-1"
+    worktree.mkdir(parents=True)
+    monkeypatch.setattr(runmod, "issue_worktree_dir", lambda repo, issue_number: worktree)
+    monkeypatch.setattr(runmod, "_ensure_worktree", lambda **kwargs: worktree)
+
+    # Case 1: Trusted PR comment arrives during default-branch sync -> next poll triggers pr_updated.
+    current_pr = {"pr": pr_before}
+    gh1 = _GhStub(issue=issue)
+    gh1.view_pr = lambda *, number, include_comments=False: current_pr["pr"]
+    git1 = _SyncGit()
+    triggers1: list[tuple[str, ...]] = []
+
+    def _run1(**kwargs) -> None:
+        triggers1.append(kwargs["trigger_reasons"])
+        if len(triggers1) == 1:
+            current_pr["pr"] = pr_with_mid_run_comment
+
+    monkeypatch.setattr(runmod, "_maybe_run_codex", _run1)
+    state1 = RepoState(
+        issues={
+            1: IssueState(
+                branch=branch,
+                pr=77,
+                trusted_issue_body="initial work",
+                last_seen_issue_updated_at=issue.updated_at,
+                last_seen_pr_updated_at=pr_before.updated_at,
+                last_seen_default_branch_sha="sha-old",
+                last_seen_allowed_issue_digest=None,
+                last_seen_allowed_pr_digest=None,
+            )
+        }
+    )
+    rt1 = _iteration_runtime(tmp_path, gh1, git1)
+    runmod._run_one_iteration(rt=rt1, state=state1)
+
+    expected_pre_pr_digest = pr_allowed_human_activity_digest(
+        allowed_logins=ALLOWED,
+        comments=[(c.id, c.author, c.updated_at, c.body) for c in pr_before.comments],
+        reviews=(),
+        review_comments=(),
+        issue_author="trusted-user",
+    )
+    assert triggers1 == [("default_branch_advanced",)]
+    assert state1.issues[1].last_seen_pr_updated_at == pr_before.updated_at
+    assert state1.issues[1].last_seen_allowed_pr_digest == expected_pre_pr_digest
+
+    runmod._run_one_iteration(rt=rt1, state=state1)
+    assert triggers1 == [("default_branch_advanced",), ("pr_updated",)]
+    assert state1.issues[1].last_seen_pr_updated_at == pr_with_mid_run_comment.updated_at
+
+    # Case 2: Existing PR comment, no new PR comment during run (only bot timestamp bump) -> next poll is idle.
+    pr_bot_touched = replace(pr_before, updated_at="2026-02-13T00:02:00Z")
+    current_pr2 = {"pr": pr_before}
+    gh2 = _GhStub(issue=issue)
+    gh2.view_pr = lambda *, number, include_comments=False: current_pr2["pr"]
+    git2 = _SyncGit()
+    triggers2: list[tuple[str, ...]] = []
+
+    def _run2(**kwargs) -> None:
+        triggers2.append(kwargs["trigger_reasons"])
+        if len(triggers2) == 1:
+            current_pr2["pr"] = pr_bot_touched
+
+    monkeypatch.setattr(runmod, "_maybe_run_codex", _run2)
+    state2 = RepoState(
+        issues={
+            1: IssueState(
+                branch=branch,
+                pr=77,
+                trusted_issue_body="initial work",
+                last_seen_issue_updated_at=issue.updated_at,
+                last_seen_pr_updated_at=pr_before.updated_at,
+                last_seen_default_branch_sha="sha-old",
+                last_seen_allowed_issue_digest=None,
+                last_seen_allowed_pr_digest=None,
+            )
+        }
+    )
+    rt2 = _iteration_runtime(tmp_path, gh2, git2)
+    runmod._run_one_iteration(rt=rt2, state=state2)
+    assert triggers2 == [("default_branch_advanced",)]
+    assert state2.issues[1].last_seen_pr_updated_at == pr_bot_touched.updated_at
+    assert state2.issues[1].last_seen_allowed_pr_digest == expected_pre_pr_digest
+
+    runmod._run_one_iteration(rt=rt2, state=state2)
+    assert triggers2 == [("default_branch_advanced",)]

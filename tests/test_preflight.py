@@ -348,10 +348,14 @@ def test_run_status_is_readonly_safe_while_locked_and_reports_worktrees_and_orph
     monkeypatch.setattr(preflight, "issue_worktree_dir", lambda repo, num: wt_root / f"issue-{num}")
 
     class _GitOnlyRunner(Runner):
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
         def run(self, args, *, cwd=None, check=True, timeout_s=None, **kwargs) -> CmdResult:
             argv = list(args)
+            self.calls.append(argv)
             assert argv[0] == "git", f"status must never call non-git commands: {argv}"
-            if argv[:2] == ["git", "status"]:
+            if argv[:3] == ["git", "--no-optional-locks", "status"]:
                 return CmdResult(args=argv, returncode=0, stdout=" M a.py\n", stderr="")
             if argv[:2] == ["git", "rev-parse"] and "--git-dir" in argv:
                 return CmdResult(args=argv, returncode=0, stdout=".git\n", stderr="")
@@ -361,14 +365,17 @@ def test_run_status_is_readonly_safe_while_locked_and_reports_worktrees_and_orph
 
     lock = acquire_session_lock(path=state_dir / "session.lock", metadata={"repo": "owner/repo", "instance_id": "inst-1"})
     try:
+        json_runner = _GitOnlyRunner()
         out_json = StringIO()
         rc = preflight.run_status(
             repo_ssh_url="git@github.com:owner/repo.git",
-            runner=_GitOnlyRunner(),
+            runner=json_runner,
             json_output=True,
             out=out_json,
         )
         assert rc == 0
+        assert ["git", "--no-optional-locks", "status", "--porcelain"] in json_runner.calls
+        assert ["git", "status", "--porcelain"] not in json_runner.calls
         data = json.loads(out_json.getvalue())
         assert data["ok"] is True
         assert data["session_lock"]["active"] is True

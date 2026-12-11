@@ -579,7 +579,7 @@ def run_status(
         in_progress_git_op: bool | None = None
         if wt_exists:
             try:
-                dirty = bool(git.status_porcelain(cwd=wt_dir).strip())
+                dirty = bool(git.status_porcelain(cwd=wt_dir, no_optional_locks=True).strip())
                 in_progress_git_op = git.has_in_progress_operation(cwd=wt_dir)
             except (CommandError, CommandTimeout, OSError):
                 dirty = None

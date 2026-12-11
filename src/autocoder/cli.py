@@ -56,9 +56,15 @@ _autocoder() {
     _describe 'command' commands
     return
   fi
-  case "${words[2]}" in
+  local cmd="${words[2]}"
+  shift words
+  (( CURRENT-- ))
+  case "${cmd}" in
     completion)
-      _values 'shell' bash zsh
+      _arguments '1:shell:(bash zsh)'
+      ;;
+    run)
+      _arguments '1:repository SSH URL:'
       ;;
     doctor|dry-run|status)
       _arguments '--json[emit machine-readable JSON output]' '1:repository SSH URL:'

@@ -5,6 +5,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -176,8 +178,9 @@ class GitClient:
     def current_branch(self, *, cwd: Path) -> str:
         return self._git(["branch", "--show-current"], cwd=cwd).strip()
 
-    def status_porcelain(self, *, cwd: Path) -> str:
-        return self._git(["status", "--porcelain"], cwd=cwd)
+    def status_porcelain(self, *, cwd: Path, no_optional_locks: bool = False) -> str:
+        args = ["--no-optional-locks", "status", "--porcelain"] if no_optional_locks else ["status", "--porcelain"]
+        return self._git(args, cwd=cwd)
 
     def has_in_progress_operation(self, *, cwd: Path) -> bool:
         """
@@ -333,6 +336,8 @@ class GitClient:
         if not blob_ids:
             return
         argv = ["git", "cat-file", "--batch"]
+        timeout_s = _LOCAL_GIT_TIMEOUT_S
+        deadline = time.monotonic() + timeout_s
         with tempfile.TemporaryFile(mode="w+b") as batch_in:
             for oid in blob_ids:
                 batch_in.write(oid.encode("ascii") + b"\n")
@@ -347,14 +352,33 @@ class GitClient:
             )
             assert proc.stdout is not None
             assert proc.stderr is not None
+            timed_out = threading.Event()
+            stop_lock = threading.Lock()
+            done = False
+
+            def _on_timeout() -> None:
+                with stop_lock:
+                    if done:
+                        return
+                    timed_out.set()
+                    _stop_process_group(proc)
+
+            timer = threading.Timer(timeout_s, _on_timeout)
+            timer.daemon = True
+            timer.start()
             completed = False
+            aborted = False
             try:
                 for _oid in blob_ids:
                     header_raw = proc.stdout.readline()
                     if not header_raw:
+                        if timed_out.is_set():
+                            break
                         raise RuntimeError("unexpected EOF from git cat-file --batch")
                     parts = header_raw.decode("ascii", errors="replace").strip().split()
                     if len(parts) != 3 or parts[1] != "blob":
+                        if timed_out.is_set():
+                            break
                         raise RuntimeError(f"unexpected git cat-file --batch header: {parts!r}")
                     size = int(parts[2])
                     if size > _MAX_BLOB_BYTES:
@@ -375,15 +399,36 @@ class GitClient:
                         tail = window[-_SCAN_OVERLAP_BYTES:] if remaining > 0 else b""
                     # Each object payload in `git cat-file --batch` is terminated by a single LF.
                     _read_exact(proc.stdout, 1)
-                completed = True
+                if not timed_out.is_set():
+                    completed = True
+            except BaseException as exc:
+                if isinstance(exc, (KeyboardInterrupt, SystemExit, GeneratorExit)):
+                    aborted = True
+                    raise
+                if not timed_out.is_set():
+                    raise
             finally:
+                with stop_lock:
+                    done = True
+                timer.cancel()
+                if timed_out.is_set() and not aborted:
+                    stderr_bytes = proc.stderr.read()
+                    proc.stdout.close()
+                    proc.stderr.close()
+                    raise CommandTimeout(
+                        argv=argv,
+                        timeout_s=timeout_s,
+                        stderr=stderr_bytes.decode("utf-8", errors="replace"),
+                    )
                 if not completed:
-                    _stop_process_group(proc)
+                    if not timed_out.is_set():
+                        _stop_process_group(proc)
                     proc.stdout.close()
                     proc.stderr.close()
                 else:
+                    remaining_wait = max(0.0, deadline - time.monotonic())
                     try:
-                        returncode = proc.wait(timeout=_LOCAL_GIT_TIMEOUT_S)
+                        returncode = proc.wait(timeout=remaining_wait)
                     except subprocess.TimeoutExpired as exc:
                         _stop_process_group(proc)
                         stderr_bytes = proc.stderr.read()
@@ -391,7 +436,7 @@ class GitClient:
                         proc.stderr.close()
                         raise CommandTimeout(
                             argv=argv,
-                            timeout_s=_LOCAL_GIT_TIMEOUT_S,
+                            timeout_s=timeout_s,
                             stderr=stderr_bytes.decode("utf-8", errors="replace"),
                         ) from exc
                     stderr_bytes = proc.stderr.read()
